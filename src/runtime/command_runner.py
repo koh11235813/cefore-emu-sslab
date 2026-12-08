@@ -25,6 +25,30 @@ from typing import IO, Any, Callable, Optional, Sequence, Union
 ROOT_SENTINEL = "root"
 
 
+@dataclass(frozen=True)
+class NetnsHost:
+    """A host that is a named network namespace, not a Mininet Node.
+
+    The ceforeemu-net backend's ``net.get(name)`` returns one of these. It
+    carries only the argv prefix that enters the host (``ceforeemu-net exec
+    hN --``), so the process itself is still spawned here, in the one module
+    allowed to spawn processes, and the seam guard test keeps holding.
+    """
+
+    name: str
+    exec_prefix: tuple[str, ...]
+
+
+def run_interactive(argv: Sequence[str]) -> int:
+    """Run an interactive root-namespace program on this terminal; return its rc.
+
+    For the end-of-run shell that replaces Mininet's CLI. Unlike
+    ``CommandRunner.run`` it inherits stdin, stdout and stderr: a shell fed
+    ``/dev/null`` would exit at once.
+    """
+    return subprocess.call([str(a) for a in argv])
+
+
 def _decode(data) -> str:
     if isinstance(data, bytes):
         return data.decode(errors="replace")
@@ -159,11 +183,13 @@ class _MininetHandle(CommandHandle):
 
 
 class MininetCommandRunner(CommandRunner):
-    """CommandRunner backed by a real Mininet network.
+    """CommandRunner backed by a live network: Mininet or ceforeemu-net.
 
-    Commands run in the target host's netns via ``host.popen`` with an argv
-    list (no shell). The root sentinel routes to a plain subprocess so bridge /
-    external-network setup uses the same seam.
+    Commands run in the target host's netns with an argv list (no shell):
+    via ``host.popen`` for a Mininet Node, or behind ``ceforeemu-net exec``
+    for a :class:`NetnsHost`. The root sentinel routes to a plain subprocess
+    so bridge / external-network setup uses the same seam. The name predates
+    the second backend and stays until Mininet is removed.
     """
 
     def __init__(self, net):
@@ -177,7 +203,17 @@ class MininetCommandRunner(CommandRunner):
             kwargs["cwd"] = str(cwd)
         if node == ROOT_SENTINEL:
             return subprocess.Popen(argv, **kwargs)
-        return self._net.get(node).popen(argv, **kwargs)
+        host = self._net.get(node)
+        if isinstance(host, NetnsHost):
+            # start_new_session mirrors Mininet's `mnexec -d` (setsid): a
+            # Ctrl-C at the terminal must reach the scenario's own handler,
+            # not every cefnetd and cefgetfile directly. ceforeemu-net exec
+            # execs the command in place, so proc.pid is the command's pid
+            # and terminate()/kill() reach it, as they do through mnexec.
+            return subprocess.Popen(
+                [*host.exec_prefix, *argv], start_new_session=True, **kwargs
+            )
+        return host.popen(argv, **kwargs)
 
     def _spawn(self, node, argv, log_path, cwd, capture) -> _MininetHandle:
         argv = [str(a) for a in argv]

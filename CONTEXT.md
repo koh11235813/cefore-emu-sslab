@@ -8,6 +8,10 @@ CeforeEmu emulates Content-Centric Networking (Cefore) deployments on Mininet. T
 The single seam through which every command sent to a Mininet host (or the root namespace) is executed. Owns argv execution, output redirection, and the lifecycle of long-running processes. Has two adapters: a real Mininet-backed one and a recording fake for tests.
 _Avoid_: shell helper, exec wrapper, "host.cmd()" path
 
+**Network backend**:
+What builds and changes the experiment network: Mininet (the default) or ceforeemu-net (config key `ceforeemu_net`). Scenarios hold either as `net`. A ceforeemu-net `net` is a `CeforeEmuNet`, which answers the Mininet calls CeforeEmu makes with Mininet's meaning (`start`, `stop`, `get`, `hosts`, `configLinkStatus`); its hosts are `NetnsHost`s, whose commands the real CommandRunner runs behind `ceforeemu-net exec`.
+_Avoid_: "the Mininet", "fake Mininet"
+
 **CommandResult**:
 The value a CommandRunner returns for a finished command: `returncode`, `stdout`, `stderr`, `timed_out`, `cancelled`, `log_path`. Deadline/cancellation is expressed through the `timed_out`/`cancelled` flags, not through a sentinel returncode.
 _Avoid_: output, return tuple, proc result

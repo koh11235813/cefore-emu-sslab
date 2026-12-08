@@ -1,0 +1,308 @@
+"""Tests for the ceforeemu-net backend (src/runtime/ceforeemu_net.py).
+
+No ceforeemu-net binary runs here: subcommands go through a
+FakeCommandRunner, so the assertions are on the argv CeforeEmu sends and on
+what it does with the JSON lines and stderr it gets back. The live path is
+gated by the cefore-run-tests smoke matrix with ``--ceforeemu-net``.
+"""
+
+import json
+import random
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from src.runtime.bandwidth import set_link_bandwidth
+from src.runtime.ceforeemu_net import (
+    CeforeEmuNet,
+    CeforeEmuNetError,
+    PlannedLink,
+    plan_links,
+    topo_json,
+)
+from src.runtime.cleanup import cleanup_all
+from src.runtime.command_runner import (
+    ROOT_SENTINEL,
+    FakeCommandRunner,
+    MininetCommandRunner,
+    NetnsHost,
+)
+from src.runtime.links import set_node_links_state
+from src.runtime.topo import ExplicitLinksTopo, LineTopo, MeshTopo
+from mininet.topo import Topo
+
+BIN = "/opt/ferrocef/ceforeemu-net"
+
+
+def _ports_ascend_per_node(links):
+    """ceforeemu-net's naming rule: each node's links, in list order, are
+    ports 0, 1, 2... for a host and 1, 2, 3... for a switch."""
+    seen = {}
+    for link in links:
+        if link.node_port != seen.get(link.node, 0):
+            return False
+        if link.switch_port != seen.get(link.switch, 1):
+            return False
+        seen[link.node] = link.node_port + 1
+        seen[link.switch] = link.switch_port + 1
+    return True
+
+
+def _up_lines(links, setup_ms=6.0):
+    """The stdout `ceforeemu-net up` prints for these links (the fields used)."""
+    lines = [
+        {"kind": "link", "node": lk.node, "intf": lk.node_intf,
+         "switch": lk.switch, "switch_intf": lk.switch_intf, "addrs": []}
+        for lk in links
+    ]
+    lines.append({"kind": "up", "experiment": "ceforeemu", "setup_ms": setup_ms})
+    return "".join(json.dumps(line) + "\n" for line in lines)
+
+
+class TestPlanLinks:
+    def test_line_topo_names_match_mininet_ports(self):
+        """LineTopo links switch-first (addLink(s, h)); the host end still
+        becomes `node`, and each name is the port Mininet assigned."""
+        links = plan_links(LineTopo(hosts=3))
+        assert links == [
+            PlannedLink("h0", "s0", 0, 1),
+            PlannedLink("h1", "s0", 0, 2),
+            PlannedLink("h1", "s1", 1, 1),
+            PlannedLink("h2", "s1", 0, 2),
+        ]
+        assert [lk.node_intf for lk in links] == [
+            "h0-eth0", "h1-eth0", "h1-eth1", "h2-eth0",
+        ]
+
+    def test_mesh_topo_host_ports_equal_mesh_links_host_eth(self):
+        """apply_ip_addr addresses h{idx}-eth{host_eth[idx]}; the planned
+        host port for each (host, switch) must be that same number."""
+        topo = MeshTopo(
+            hosts=8, swhich_num=12, rng=random.Random(42),
+            node_per_switch=3, host_degree_min=2, host_degree_max=3,
+        )
+        links = plan_links(topo)
+        planned = {(lk.node, lk.switch): lk.node_port for lk in links}
+        expected = {
+            (f"h{h}", entry["switch"]): eth
+            for entry in topo.mesh_links
+            for h, eth in entry["host_eth"].items()
+        }
+        assert planned == expected
+        assert _ports_ascend_per_node(links)
+
+    def test_explicit_links_topo_order_is_reproducible(self):
+        topo = ExplicitLinksTopo(hosts=4, links=[[0, 1], [1, 2], [2, 3], [3, 0]])
+        links = plan_links(topo)
+        assert _ports_ascend_per_node(links)
+        assert {(lk.node, lk.switch): lk.node_port for lk in links} == {
+            (f"h{h}", entry["switch"]): eth
+            for entry in topo.mesh_links
+            for h, eth in entry["host_eth"].items()
+        }
+
+    def test_host_to_host_link_is_rejected(self):
+        topo = Topo()
+        topo.addHost("h0")
+        topo.addHost("h1")
+        topo.addLink("h0", "h1")
+        with pytest.raises(ValueError) as exc_info:
+            plan_links(topo)
+        assert str(exc_info.value) == (
+            "link h0-h1: ceforeemu-net links a host to a switch only"
+        )
+
+    def test_port_gap_is_rejected(self):
+        """A port number no link order can produce (h0-eth1 with no eth0)."""
+        topo = Topo()
+        topo.addHost("h0")
+        topo.addSwitch("s0")
+        topo.addLink("h0", "s0", port1=1, port2=1)
+        with pytest.raises(ValueError) as exc_info:
+            plan_links(topo)
+        assert str(exc_info.value) == (
+            "no link order reproduces these port numbers: h0-eth1/s0-eth1"
+        )
+
+
+def test_topo_json_lists_names_only():
+    topo = LineTopo(hosts=3)
+    assert topo_json(topo, plan_links(topo)) == {
+        "hosts": [{"name": "h0"}, {"name": "h1"}, {"name": "h2"}],
+        "switches": [{"name": "s0"}, {"name": "s1"}],
+        "links": [
+            {"node": "h0", "switch": "s0"},
+            {"node": "h1", "switch": "s0"},
+            {"node": "h1", "switch": "s1"},
+            {"node": "h2", "switch": "s1"},
+        ],
+    }
+
+
+@pytest.fixture
+def runner():
+    return FakeCommandRunner()
+
+
+@pytest.fixture
+def net(tmp_path, runner):
+    return CeforeEmuNet(
+        LineTopo(hosts=3), BIN, tmp_path / "topo.json", runner=runner
+    )
+
+
+class TestCeforeEmuNet:
+    def test_start_writes_topo_json_and_runs_up(self, net, runner, tmp_path):
+        runner.script_run(stdout=_up_lines(net.links, setup_ms=6.5))
+        with patch("src.runtime.ceforeemu_net.info"):
+            net.start()
+        assert runner.runs[0]["node"] == ROOT_SENTINEL
+        assert runner.runs[0]["argv"] == [
+            BIN, "up", str(tmp_path / "topo.json"), "--experiment", "ceforeemu",
+        ]
+        written = json.loads((tmp_path / "topo.json").read_text())
+        assert written == topo_json(LineTopo(hosts=3), net.links)
+        assert net.setup_ms == 6.5
+
+    def test_start_stops_on_interface_name_drift(self, net, runner):
+        drifted = [
+            PlannedLink(lk.node, lk.switch, lk.node_port, lk.switch_port)
+            for lk in net.links
+        ]
+        drifted[0], drifted[1] = drifted[1], drifted[0]
+        runner.script_run(stdout=_up_lines(drifted))
+        with pytest.raises(CeforeEmuNetError) as exc_info:
+            net.start()
+        reported = [(lk.node_intf, lk.switch_intf) for lk in drifted]
+        planned = [(lk.node_intf, lk.switch_intf) for lk in net.links]
+        assert str(exc_info.value) == (
+            f"ceforeemu-net up named interfaces {reported}, expected {planned}"
+        )
+
+    def test_failure_reports_last_stderr_line(self, net, runner):
+        runner.script_run(
+            returncode=1,
+            stderr="ceforeemu-net: waiting for the lock\nup: h0 already exists\n",
+        )
+        with pytest.raises(CeforeEmuNetError) as exc_info:
+            net.start()
+        assert str(exc_info.value) == (
+            "ceforeemu-net up failed (rc=1): up: h0 already exists"
+        )
+
+    def test_stop_runs_down_for_its_experiment(self, net, runner):
+        net.stop()
+        assert runner.runs[-1]["argv"] == [BIN, "down", "--experiment", "ceforeemu"]
+
+    def test_config_link_status_runs_link(self, net, runner):
+        net.configLinkStatus("h1", "s0", "down")
+        assert runner.runs[-1]["argv"] == [
+            BIN, "link", "h1", "s0", "down", "--experiment", "ceforeemu",
+        ]
+
+    def test_set_bw_formats_mbit_without_trailing_zero(self, net, runner):
+        net.set_bw("h1", "s1", 10.0)
+        net.set_bw("h1", "s1", 0.5)
+        assert [r["argv"][1:5] for r in runner.runs] == [
+            ["bw", "h1", "s1", "10"],
+            ["bw", "h1", "s1", "0.5"],
+        ]
+
+    def test_get_returns_netns_host_and_unknown_raises_key_error(self, net):
+        assert net.get("h2") == NetnsHost("h2", (BIN, "exec", "h2", "--"))
+        assert [h.name for h in net.hosts] == ["h0", "h1", "h2"]
+        with pytest.raises(KeyError):
+            net.get("h9")
+
+    def test_switches_of_lists_each_switch_once(self, net):
+        assert net.switches_of("h1") == ["s0", "s1"]
+        assert net.switches_of("h0") == ["s0"]
+
+    def test_interact_skips_when_shell_is_missing(self, tmp_path, runner):
+        net = CeforeEmuNet(
+            LineTopo(hosts=3), tmp_path / "ceforeemu-net", tmp_path / "t.json",
+            runner=runner,
+        )
+        with patch("src.runtime.ceforeemu_net.run_interactive") as run_i, patch(
+            "src.runtime.ceforeemu_net.info"
+        ) as info:
+            net.interact()
+        run_i.assert_not_called()
+        info.assert_called_once_with(
+            f"*** {tmp_path / 'ceforeemu-shell'} not found; "
+            "skipping the interactive shell\n"
+        )
+
+    def test_interact_runs_shell_beside_the_binary(self, tmp_path, runner):
+        shell = tmp_path / "ceforeemu-shell"
+        shell.write_text("")
+        net = CeforeEmuNet(
+            LineTopo(hosts=3), tmp_path / "ceforeemu-net", tmp_path / "t.json",
+            runner=runner,
+        )
+        with patch("src.runtime.ceforeemu_net.run_interactive") as run_i:
+            net.interact()
+        run_i.assert_called_once_with([str(shell), "--experiment", "ceforeemu"])
+
+
+class TestCallSitesOnCeforeEmuNet:
+    def test_host_down_flips_every_switch_link_of_the_host(self, net, runner):
+        set_node_links_state(net, "h1", "down")
+        assert [r["argv"][1:5] for r in runner.runs] == [
+            ["link", "h1", "s0", "down"],
+            ["link", "h1", "s1", "down"],
+        ]
+
+    def test_set_link_bandwidth_runs_bw_once(self, net, runner):
+        with patch("src.runtime.bandwidth.info"):
+            set_link_bandwidth(net, "h0", "s0", 5.0)
+        assert [r["argv"][1:5] for r in runner.runs] == [["bw", "h0", "s0", "5"]]
+
+    def test_cleanup_all_runs_down_and_skips_mn_cleanup(self, net, runner, tmp_path):
+        with patch("src.runtime.cleanup.mn_cleanup") as mn_cleanup, patch(
+            "src.runtime.cleanup.info"
+        ), patch("src.runtime.cleanup.MininetCommandRunner", return_value=runner):
+            cleanup_all(net, [])
+        mn_cleanup.assert_not_called()
+        assert runner.runs[-1]["argv"] == [BIN, "down", "--experiment", "ceforeemu"]
+
+    def test_cleanup_all_still_runs_mn_cleanup_for_mininet(self):
+        mininet_net = MagicMock(hosts=[])
+        with patch("src.runtime.cleanup.mn_cleanup") as mn_cleanup, patch(
+            "src.runtime.cleanup.info"
+        ):
+            cleanup_all(mininet_net, [])
+        mininet_net.stop.assert_called_once_with()
+        mn_cleanup.assert_called_once_with()
+
+
+def test_runner_runs_netns_host_commands_behind_its_exec_prefix():
+    """The seam prepends the host's exec prefix; `env` stands in for
+    `ceforeemu-net exec hN --` so a real process runs without a netns."""
+    fake_net = MagicMock()
+    fake_net.get.return_value = NetnsHost("h0", ("env",))
+    result = MininetCommandRunner(fake_net).run("h0", ["echo", "on h0"])
+    assert result.returncode == 0
+    assert result.stdout == "on h0\n"
+    fake_net.get.assert_called_once_with("h0")
+
+
+def test_cleanup_all_removes_only_this_runs_daemon_logs(net, runner, tmp_path):
+    """mn -c's rm of /tmp/*.log removed these on Mininet; on ceforeemu-net
+    cleanup_all removes exactly the daemon logs the node dirs name."""
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    node_dir = tmp_path / "h0"
+    node_dir.mkdir()
+    (node_dir / "cefnetd.conf").write_text("PORT_NUM=9999\nLOCAL_SOCK_ID=3\n")
+    (node_dir / "csmgrd.conf").write_text("PORT_NUM=9800\nLOCAL_SOCK_ID=4\n")
+    for name in ("cefnetd_9999_3.log", "csmgrd_9800_4.log", "other.log"):
+        (tmp_dir / name).write_text("x")
+    with patch("src.runtime.daemon_logs._TMP_DIR", tmp_dir), patch(
+        "src.runtime.cleanup.cleanup_node_dirs"
+    ) as cleanup_node_dirs, patch("src.runtime.cleanup.info"), patch(
+        "src.runtime.cleanup.MininetCommandRunner", return_value=runner
+    ):
+        cleanup_all(net, [node_dir])
+    assert sorted(p.name for p in tmp_dir.iterdir()) == ["other.log"]
+    cleanup_node_dirs.assert_called_once_with([node_dir])
