@@ -254,6 +254,12 @@ def op_log_text(op_type: str, outcome: NativeOutcome) -> str:
     and the log-only ``ceforeemu-log`` pipeline, read a runner get the way
     they read a cefgetfile run, with the prefix saying who wrote the line.
     A failed get gets no marker, so both judges see it as failed.
+
+    A put gets no marker. ``ceforeemu-log`` counts a put as published only
+    when it finds a ``[cefputfile] <field> = <value>`` line, and only
+    cefputfile writes those; a runner line under that prefix would claim
+    cefputfile wrote it. So ``ceforeemu-log`` reads every runner put as
+    failed (README notes this); results.json judges puts by exit_code.
     """
     text = outcome.detail + "\n"
     if op_type == "get" and outcome.ok:

@@ -285,7 +285,7 @@ The CLI flag is `--native-content-runner PATH` (disaster only). Leave the key ou
 - That hold-back covers native gets only. A `get` that stays on the CLI worker (see above) and a native `get` of the same URI on the same host can run at the same time and write the same `out_file` and log file, so one can delete or overwrite the other's output and either record can be judged from the other's file. Give such gets different URIs or hosts.
 - Ops no longer wait for each other. On the CLI worker a `get` scheduled after a `put` starts only once that put has finished. On the runner both start when their events fire, so a `get` can run before an earlier `put` of the same URI has finished publishing, and results arrive in completion order, not in event order.
 - Each op has a 60 s budget. The runner's stderr goes to `<phase>_ceforeemu-runner.stderr.log` in the run directory.
-- `ceforeemu-log` reads no throughput fields from a native put's log, so it judges that put as failed. It also shows no throughput, goodput or jitter for a native get, because the runner's log line has none of `cefgetfile`'s statistics. The get's success is still judged correctly.
+- `ceforeemu-log` judges a native put as failed. Its put rule needs a `[cefputfile] <field> = <value>` line, and only `cefputfile` writes those; a line with that prefix from the runner would misstate who wrote it, so none is written. results.json still judges the put from its exit code. It also shows no throughput, goodput or jitter for a native get, because the runner's log line has none of `cefgetfile`'s statistics. The get's success is still judged correctly.
 
 ### Monitoring
 
