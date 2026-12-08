@@ -5,13 +5,19 @@ shell utilities (echo / sleep / printf) so the real adapter's wait, deadline,
 cancellation, and redirect behaviour is exercised without Mininet or sudo.
 """
 
+import os
+import signal
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 from src.runtime.command_runner import (
     ROOT_SENTINEL,
     FakeCommandRunner,
     MininetCommandRunner,
+    run_interactive,
 )
 
 
@@ -184,3 +190,60 @@ class TestMininetCommandRunnerSeparateStderr:
         )
         assert time.monotonic() - start < 5
         assert result.timed_out is True
+
+
+# ---------------------------------------------------------------------------
+# run_interactive (the end-of-run shell)
+# ---------------------------------------------------------------------------
+
+_REPO = Path(__file__).resolve().parents[2]
+
+# A shell that, like ceforeemu-shell, handles Ctrl-C and keeps running.
+_SHELL_SURVIVING_CTRL_C = (
+    "trap 'echo shell-got-int; got=1' INT; echo ready; "
+    "while [ -z \"$got\" ]; do sleep 0.05; done; echo shell-done"
+)
+
+_DRIVER = f"""
+import signal, sys
+sys.path.insert(0, {str(_REPO)!r})
+from src.runtime.command_runner import run_interactive
+before = signal.getsignal(signal.SIGINT)
+rc = run_interactive(["sh", "-c", {_SHELL_SURVIVING_CTRL_C!r}])
+print("returned", rc, flush=True)
+print("handler restored", signal.getsignal(signal.SIGINT) is before, flush=True)
+"""
+
+
+def test_run_interactive_leaves_ctrl_c_to_the_shell(tmp_path):
+    """2026-12-08 review fix: Ctrl-C reaches every process in the terminal's
+    foreground group, Python included. Python raised KeyboardInterrupt,
+    killed the shell and tore the experiment down while the shell still
+    owned the terminal. Now Python waits for the shell to exit on its own."""
+    driver = subprocess.Popen(
+        [sys.executable, "-c", _DRIVER],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,  # its own group stands in for the terminal's
+    )
+    assert driver.stdout.readline() == "ready\n"
+    os.killpg(driver.pid, signal.SIGINT)
+    out, err = driver.communicate(timeout=10)
+    assert (driver.returncode, err) == (0, "")
+    assert out.splitlines() == [
+        "shell-got-int",
+        "shell-done",
+        "returned 0",
+        "handler restored True",
+    ]
+
+
+def test_run_interactive_does_not_pass_an_ignored_sigint_to_the_shell(capfd):
+    """An ignored SIGINT survives exec, and a non-interactive sh cannot undo
+    it, so Ctrl-C would no longer stop the commands the shell runs."""
+    before = signal.getsignal(signal.SIGINT)
+    assert run_interactive(["sh", "-c", "grep '^SigIgn:' /proc/self/status"]) == 0
+    sig_ign_mask = int(capfd.readouterr().out.split()[1], 16)
+    assert sig_ign_mask & (1 << (signal.SIGINT - 1)) == 0
+    assert signal.getsignal(signal.SIGINT) is before

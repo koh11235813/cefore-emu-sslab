@@ -12,6 +12,7 @@ CommandHandle / Node name / Root sentinel).
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import time
 from abc import ABC, abstractmethod
@@ -45,8 +46,24 @@ def run_interactive(argv: Sequence[str]) -> int:
     For the end-of-run shell that replaces Mininet's CLI. Unlike
     ``CommandRunner.run`` it inherits stdin, stdout and stderr: a shell fed
     ``/dev/null`` would exit at once.
+
+    Ctrl-C is the shell's while it runs. The terminal sends SIGINT to its
+    whole foreground process group, this process included, and a
+    KeyboardInterrupt here would kill the shell and tear the experiment down
+    under it. Mininet's CLI catches KeyboardInterrupt itself, so its path
+    needs none of this. Must be called from the main thread, the only one
+    ``signal.signal`` accepts.
     """
-    return subprocess.call([str(a) for a in argv])
+    # 2026-12-08 review fix: Ctrl-C in ceforeemu-shell (meant to stop a
+    # command in it) ended the run 0.25 s later. A do-nothing handler rather
+    # than SIG_IGN: exec resets a handled signal to its default but keeps an
+    # ignored one, and a shell that started with SIGINT ignored could not
+    # Ctrl-C the commands it runs.
+    previous = signal.signal(signal.SIGINT, lambda signum, frame: None)
+    try:
+        return subprocess.call([str(a) for a in argv])
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _decode(data) -> str:
