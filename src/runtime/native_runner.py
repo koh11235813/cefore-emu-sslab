@@ -117,6 +117,10 @@ class NativeOp:
     # (the CLI path's naming, kept for records), and the runner fails a get
     # whose out_file another get in flight still writes.
     exclusive: str | None = None
+    # Called once, with the client's lock held, when the request is handed
+    # to the runner: the moment the op starts, as a CLI op starts when its
+    # process spawns. Must be quick and must not call back into the client.
+    on_send: Callable[[], None] | None = None
 
     @property
     def deadline_s(self) -> float:
@@ -442,6 +446,8 @@ class NativeRunnerClient:
         )
         line = json.dumps(op.request, separators=(",", ":")) + "\n"
         self._enqueue_line(line.encode())
+        if op.on_send is not None:
+            op.on_send()
 
     def _enqueue_line(self, line: bytes | None) -> None:
         """Queue a line (None = close stdin) for the writer thread."""

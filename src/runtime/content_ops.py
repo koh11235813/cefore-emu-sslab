@@ -351,14 +351,22 @@ class ContentOperationRunner:
         Records keep the CLI path's shape and paths: the same out_file and
         log_file names, the same Verdict rules (see native_runner.op_log_text
         for what the log file holds), and down_hosts snapshotted when the op
-        starts, which for the runner is now.
+        starts. For the runner that is when the request is sent, which can be
+        later than now: an op waits in the client while its host is at the
+        in-flight cap or another get writes its out_file.
         """
         host = int(event["host"])
         uri = event["uri"]
         cmd = "cefgetfile" if op_type == "get" else "cefputfile"
         log_path = self._log_path(cmd, host, uri)
         out_path = self._get_out_path(host, uri) if op_type == "get" else None
-        down_hosts = self._flap_state.snapshot()
+        # 2026-12-08 review fix: taken at submit, the snapshot missed hosts
+        # that went down while the op waited in the client's queue.
+        sent_down_hosts: list = []
+
+        def mark_sent() -> None:
+            sent_down_hosts.append(self._flap_state.snapshot())
+
         self._native_seq += 1
         op_id = f"{self._phase}-{self._native_seq}"
         request = build_request(
@@ -372,6 +380,11 @@ class ContentOperationRunner:
         )
 
         def record(outcome: NativeOutcome) -> None:
+            # An op that failed before it was ever sent (the runner was
+            # already gone) never started; its end is the closest moment.
+            down_hosts = (
+                sent_down_hosts[0] if sent_down_hosts else self._flap_state.snapshot()
+            )
             log_path.write_text(op_log_text(op_type, outcome), encoding="utf-8")
             if op_type == "get":
                 self._record_get(event, out_path, log_path, outcome.exit_code, down_hosts)
@@ -385,6 +398,7 @@ class ContentOperationRunner:
                 host=host,
                 request=request,
                 on_outcome=record,
+                on_send=mark_sent,
                 exclusive=request.get("out_file"),
             )
         )

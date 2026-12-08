@@ -55,13 +55,13 @@ def journal(tmp_path, monkeypatch):
     return path
 
 
-def _content_runner(tmp_path, runner_bin, *, fake=None, sink=None):
+def _content_runner(tmp_path, runner_bin, *, fake=None, sink=None, flap_state=None):
     sink = sink or RecordingSink()
     runner = ContentOperationRunner(
         MagicMock(),
         run_dir=str(tmp_path),
         sink=sink,
-        flap_state=FlapState(),
+        flap_state=flap_state or FlapState(),
         phase="event",
         runner=fake or FakeCommandRunner(),
         native_runner=runner_bin,
@@ -362,6 +362,22 @@ def test_gets_sharing_an_out_file_run_one_at_a_time(
     assert order.index("recv event-2") > order.index("done event-1")
     assert order.index("recv event-3") < order.index("done event-1")
     assert [r["success"] for r in sink.of_type("get")] == [True, True, True]
+
+
+def test_down_hosts_are_taken_when_the_op_is_sent(tmp_path, runner_bin, monkeypatch):
+    # The CLI path snapshots down_hosts when an op starts. A native op held
+    # back (here by a get of the same out_file) starts when it is sent, so a
+    # host that went down while it waited belongs in its record.
+    monkeypatch.setenv("FAKE_RUNNER_DELAY_MS", "200")
+    flap_state = FlapState()
+    runner, sink = _content_runner(tmp_path, runner_bin, flap_state=flap_state)
+    runner.start()
+    runner.submit("get", {"host": 1, "uri": URI})
+    runner.submit("get", {"host": 1, "uri": URI})
+    flap_state.update([3])
+    assert runner.wait_all(timeout=10) is True
+    runner.stop()
+    assert [r["down_hosts"] for r in sink.of_type("get")] == [[], [3]]
 
 
 # ---------------------------------------------------------------------------
