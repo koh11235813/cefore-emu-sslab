@@ -17,8 +17,39 @@ from src.runtime.command_runner import (
     ROOT_SENTINEL,
     FakeCommandRunner,
     MininetCommandRunner,
+    map_bounded,
     run_interactive,
 )
+
+
+# ---------------------------------------------------------------------------
+# map_bounded
+# ---------------------------------------------------------------------------
+
+
+def test_map_bounded_keeps_item_order_and_never_exceeds_its_bound():
+    lock = threading.Lock()
+    running = 0
+    peak = 0
+
+    def work(item):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        time.sleep(0.02)
+        with lock:
+            running -= 1
+        return item * 10
+
+    assert map_bounded(work, list(range(8)), max_workers=3) == [
+        0, 10, 20, 30, 40, 50, 60, 70,
+    ]
+    assert peak == 3
+
+
+def test_map_bounded_of_nothing_is_empty():
+    assert map_bounded(lambda item: item, []) == []
 
 
 # ---------------------------------------------------------------------------
