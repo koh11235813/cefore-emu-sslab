@@ -1,6 +1,7 @@
 """Cefore daemon control functions."""
 
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -72,6 +73,20 @@ CEFSTATUS_READY_MARKER = "CCNx Version"
 # ``interval`` up to this cap instead of polling at the initial rate.
 CEFNETD_PROBE_MAX_PAUSE = 0.5
 
+# How long a status probe that has connected may wait for cefnetd's answer.
+# cefctrl itself would wait 600 s. The readiness deadline only limits starting
+# (connecting) a probe, so this is what bounds a cefnetd that accepted the
+# connection and then stalls. 60 s is twice the slowest answer seen (29 s,
+# 12 cefnetds starting on one core, 2026-12-08); a cefnetd silent that long
+# after accepting is treated as wedged rather than slow.
+CEFNETD_ANSWER_CAP = 60.0
+
+# A status probe still running this long after it started has connected to
+# cefnetd's socket. cefctrl gives up without a connection in 2-60 ms (2 ms
+# when the socket file is missing, 60 ms when nothing listens on it; measured
+# 2026-12-08), so 1 s leaves a wide margin for a loaded host.
+CEFNETD_CONNECT_WINDOW = 1.0
+
 
 def wait_for_cefnetd(
     net,
@@ -82,6 +97,8 @@ def wait_for_cefnetd(
     *,
     deadline=None,
     cancel_event=None,
+    answer_cap=None,
+    probe_connected=None,
 ):
     """Wait until cefnetd on host ``idx`` answers a status request.
 
@@ -106,30 +123,46 @@ def wait_for_cefnetd(
 
     The probe runs ``cefctrl status`` itself, the command the
     ``/usr/local/bin/cefstatus`` sh wrapper runs with the same arguments.
-    Each probe is bounded by the time left before the deadline and by
-    ``timeout``, because cefctrl waits up to 600 s for a reply from a wedged
-    cefnetd; the runner kills the probe's whole process group at that bound.
-    The ``timeout`` cap matters when ``deadline`` moves earlier while a probe
-    runs: the probe then overruns the new deadline by at most ``timeout``.
+
+    The deadline limits starting a probe, not waiting for an answer: a probe
+    started before the deadline runs until cefnetd answers or closes the
+    connection, the wait is cancelled, or ``answer_cap`` passes. A probe that
+    cannot connect ends on its own within milliseconds, so only a probe that
+    has connected ever runs past the deadline. 2026-12-08 review fix: each
+    probe used to be killed at the deadline, so a cefnetd that bound its
+    socket and then stalled (CPU starvation) had to answer inside the window,
+    where the old serial wait (an unbounded ``cefstatus``) only needed it to
+    accept the connection there and was ready when it answered at 13.5 s.
 
     Args:
         net: Mininet network instance.
         idx: Host index.
-        timeout: Maximum wait time in seconds when ``deadline`` is None, and
-            the longest any single probe may run.
+        timeout: Maximum time in seconds to keep starting probes when
+            ``deadline`` is None.
         interval: First pause after a failed probe, in seconds.
         runner: Optional CommandRunner (defaults to a Mininet-backed one).
-        deadline: Optional callable returning the current give-up time as a
-            ``time.monotonic()`` value. It is re-read before every probe, so
-            a caller waiting on many hosts can move it while this waits.
+        deadline: Optional callable returning the current time after which no
+            new probe starts, as a ``time.monotonic()`` value. It is re-read
+            before every probe, so a caller waiting on many hosts can move it
+            while this waits.
         cancel_event: Optional event; once set, the probe in flight is
             killed and this returns False without logging.
+        answer_cap: Longest any single probe may run, in seconds; defaults to
+            the larger of ``CEFNETD_ANSWER_CAP`` and ``timeout``. cefctrl
+            would otherwise wait 600 s on a wedged cefnetd; the runner kills
+            the probe's whole process group at this bound.
+        probe_connected: Optional callable. Called with True once a probe has
+            outlived ``CEFNETD_CONNECT_WINDOW`` (it has connected and is
+            waiting for the answer) and with False when that probe ends, so a
+            caller can hold other hosts' deadlines while an answer is pending.
 
     Returns:
         True if ready, False if the deadline passed or the wait was cancelled.
     """
     node_name = f"h{idx}"
     runner = runner or MininetCommandRunner(net)
+    if answer_cap is None:
+        answer_cap = max(CEFNETD_ANSWER_CAP, timeout)
     if deadline is None:
         fixed_deadline = time.monotonic() + timeout
 
@@ -140,14 +173,10 @@ def wait_for_cefnetd(
     while True:
         if cancel_event is not None and cancel_event.is_set():
             return False
-        remaining = deadline() - time.monotonic()
-        if remaining <= 0:
+        if deadline() - time.monotonic() <= 0:
             break
-        result = runner.run(
-            node_name,
-            ["cefctrl", "status", "-d", f"./{node_name}"],
-            timeout=min(remaining, timeout),
-            cancel_event=cancel_event,
+        result = _probe_cefnetd(
+            runner, node_name, answer_cap, cancel_event, probe_connected
         )
         if CEFSTATUS_READY_MARKER in result.stdout:
             return True
@@ -160,6 +189,42 @@ def wait_for_cefnetd(
     log_path = _expected_daemon_log_path(idx, has_csmgrd=False)
     info(f"{node_name} cefnetd not ready; check {log_path}\n")
     return False
+
+
+def _probe_cefnetd(runner, node_name, answer_cap, cancel_event, probe_connected):
+    """Run one ``cefctrl status`` probe; report it as connected if it lingers.
+
+    "Connected" is inferred from the probe still running after
+    ``CEFNETD_CONNECT_WINDOW``: cefctrl without a connection exits in
+    milliseconds, so a probe alive past the window is waiting for cefnetd's
+    answer. ``probe_connected(False)`` always follows a ``True`` call, even
+    when the probe is cancelled or raises, so a caller's hold is released.
+    """
+    argv = ["cefctrl", "status", "-d", f"./{node_name}"]
+    if probe_connected is None:
+        return runner.run(
+            node_name, argv, timeout=answer_cap, cancel_event=cancel_event
+        )
+    connected = threading.Event()
+
+    def mark_connected():
+        connected.set()
+        probe_connected(True)
+
+    timer = threading.Timer(CEFNETD_CONNECT_WINDOW, mark_connected)
+    timer.daemon = True
+    timer.start()
+    try:
+        return runner.run(
+            node_name, argv, timeout=answer_cap, cancel_event=cancel_event
+        )
+    finally:
+        # join() after cancel(): a timer already firing finishes its True
+        # call before the False below, so the two never arrive out of order.
+        timer.cancel()
+        timer.join()
+        if connected.is_set():
+            probe_connected(False)
 
 
 def wait_for_csmgrd(net, idx, timeout=10, interval=0.05, runner=None):

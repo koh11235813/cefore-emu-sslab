@@ -16,6 +16,7 @@ from pathlib import Path
 from mininet.log import info
 
 from .cefore import (
+    CEFNETD_ANSWER_CAP,
     start_cefnetd,
     start_csmgrd,
     stop_cefnetd,
@@ -58,43 +59,82 @@ def build_fleet(
 
 
 class _ReadinessClock:
-    """When the concurrent cefnetd wait gives up, shared by every host's wait.
+    """When the concurrent cefnetd wait stops starting probes, for all hosts.
 
-    Rule: the wait gives up once ``per_host_timeout`` x (hosts still waiting)
-    seconds pass with no host becoming ready. The deadline is re-read before
-    each probe, so it moves as hosts answer.
+    Rule: no new status probe starts once ``per_host_timeout`` x (hosts still
+    waiting) seconds pass with no progress, where progress is a host
+    answering or a connected probe ending. While any host's probe is
+    connected and waiting for cefnetd's answer, the clock holds and no host
+    gives up. The deadline is re-read before each probe, so it moves as hosts
+    answer. A probe that already connected is never cut short by it; only
+    ``answer_cap`` bounds that probe (see ``wait_for_cefnetd``).
 
-    Why this rule (2026-12-08 review fix): one fixed timeout for every host,
-    all measured from the same moment, was stricter than the old host-by-host
-    wait, which gave each host its own timeout after the previous host's wait
-    ended. Under CPU contention (12 hosts on one core) all 12 cefnetds took
-    up to 29 s and every host was reported not ready at 10 s, where the old
-    wait succeeded. For any times at which hosts would answer, this rule
-    marks ready every host the old wait marked ready: the old wait could
-    only extend past the last host that answered by one timeout per host
-    that never answered, and this rule allows one timeout per host still
-    waiting. A host that never answers costs about one timeout after the
-    others answer (two at most: a probe started under the older, later
-    deadline runs for up to one timeout), and a fleet where none answers
-    costs one timeout per host, the old worst case.
+    Why (2026-12-08 review fixes): the old wait went host by host. Each host
+    got its own timeout, starting when the previous host's wait ended, to get
+    a ``cefstatus`` connected, and that ``cefstatus`` then waited without a
+    bound for the answer. One fixed timeout for all hosts failed every host
+    when 12 cefnetds on one core took up to 29 s, and killing probes at the
+    deadline failed a cefnetd that bound its socket and then stalled, where
+    the old wait was ready when it answered.
+
+    Guarantee against the old wait, for any times at which hosts would
+    connect and answer: if every host that connects answers within
+    ``answer_cap`` of connecting, every host the old wait marked ready is
+    marked ready here (checked by simulating both rules over random connect
+    and answer times). The old wait could only reach past the last progress
+    by one timeout per host still to wait for, plus the full answer time of a
+    host it was connected to; this rule allows the first and holds for the
+    second. Where it differs: a host that connects and stays silent past
+    ``answer_cap`` is given up there and holds the others that long, where
+    the old wait held everything for cefctrl's 600 s. A probe counts as
+    connected only after ``CEFNETD_CONNECT_WINDOW``, so a deadline that
+    expires within that first second of a connection does not hold.
+
+    Cost: a host that never connects (crashed, or never bound its socket)
+    costs about one timeout after the last progress. No wait runs past
+    ``ceiling``, one timeout plus one answer cap per host, the old worst case
+    with 600 s replaced by the cap; it stops holds that chain forever, such
+    as two cefnetds that keep accepting and closing without answering.
     """
 
-    def __init__(self, per_host_timeout, waiting):
+    def __init__(self, per_host_timeout, waiting, answer_cap):
         self._per_host_timeout = per_host_timeout
         self._waiting = waiting
-        self._last_ready = time.monotonic()
+        self._last_progress = time.monotonic()
+        self._ceiling = self._last_progress + waiting * (
+            per_host_timeout + answer_cap
+        )
+        self._held = 0
         self._lock = threading.Lock()
 
     def deadline(self):
-        """The current give-up time, as a ``time.monotonic()`` value."""
+        """The time after which no probe starts, as ``time.monotonic()``."""
         with self._lock:
-            return self._last_ready + self._per_host_timeout * self._waiting
+            if self._held:
+                return self._ceiling
+            return min(
+                self._ceiling,
+                self._last_progress + self._per_host_timeout * self._waiting,
+            )
 
     def host_ready(self):
         """Record that one more host answered just now."""
         with self._lock:
             self._waiting -= 1
-            self._last_ready = time.monotonic()
+            self._last_progress = time.monotonic()
+
+    def probe_connected(self, connected):
+        """Hold the clock while a probe waits for its answer (True), or end
+        that hold (False). Ending a hold is progress: the old wait started
+        the next host's timeout when the previous host's probe returned,
+        answered or not. It also keeps the deadline up in the moment between
+        an answered probe ending and its host being recorded ready."""
+        with self._lock:
+            if connected:
+                self._held += 1
+            else:
+                self._held -= 1
+                self._last_progress = time.monotonic()
 
 
 class DaemonFleet:
@@ -174,16 +214,20 @@ class DaemonFleet:
     def wait_ready(self):
         """Wait for cefnetd on every host at once; apply the readiness policy.
 
-        The wait ends when every host has answered or when
-        ``cefnetd_timeout`` x (hosts still waiting) seconds pass with no host
-        answering; :class:`_ReadinessClock` explains why that is never
-        stricter than the old host-by-host wait.
+        Hosts stop starting probes once ``cefnetd_timeout`` x (hosts still
+        waiting) seconds pass with no host answering and no probe waiting for
+        an answer; a probe that has connected runs on until cefnetd answers
+        or ``CEFNETD_ANSWER_CAP`` passes. :class:`_ReadinessClock` states how
+        this compares with the old host-by-host wait.
 
         Returns:
             Node names that did not become ready. With the "raise" policy a
             RuntimeError is raised instead when any host is not ready.
         """
-        clock = _ReadinessClock(self._cefnetd_timeout, len(self.node_names))
+        answer_cap = max(CEFNETD_ANSWER_CAP, self._cefnetd_timeout)
+        clock = _ReadinessClock(
+            self._cefnetd_timeout, len(self.node_names), answer_cap
+        )
         # Set when wait_ready is leaving early (Ctrl-C, a failed probe): each
         # host's wait kills its probe and returns, so leaving does not first
         # sit out every other host's remaining timeout.
@@ -193,6 +237,7 @@ class DaemonFleet:
             ready = wait_for_cefnetd(
                 self._net, _host_idx(name), timeout=self._cefnetd_timeout,
                 runner=self._runner, deadline=clock.deadline, cancel_event=stop,
+                answer_cap=answer_cap, probe_connected=clock.probe_connected,
             )
             if ready:
                 clock.host_ready()

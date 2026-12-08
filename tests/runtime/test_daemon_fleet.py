@@ -101,15 +101,17 @@ def _not_ready_on(*nodes):
 class _CefnetdSim:
     """Runner whose status probe behaves like cefctrl against a real cefnetd.
 
-    A probe blocks until its host's cefnetd answers (``ready_at`` seconds
-    after construction; None = never), the probe's timeout expires, or the
-    probe is cancelled. A probe with no timeout hangs for 30 s, as cefctrl
-    does for up to 600 s on a cefnetd that never answers.
+    Each host is ``(connect_at, answer_at)`` in seconds after construction
+    (None = never). Before ``connect_at`` a probe fails at once, as cefctrl
+    does on a missing socket. After it, a probe blocks until the host
+    answers, the probe's timeout expires, or the probe is cancelled; a probe
+    with no timeout hangs for 30 s, as cefctrl does for up to 600 s on a
+    cefnetd that never answers.
     """
 
-    def __init__(self, ready_at, *, interrupt=None):
+    def __init__(self, hosts, *, interrupt=None):
         self._t0 = time.monotonic()
-        self._ready_at = ready_at
+        self._hosts = hosts
         self._interrupt = interrupt
         self.timeouts = []
 
@@ -117,7 +119,9 @@ class _CefnetdSim:
         self.timeouts.append(timeout)
         if node == self._interrupt:
             raise KeyboardInterrupt
-        answer_at = self._ready_at[node]
+        connect_at, answer_at = self._hosts[node]
+        if connect_at is None or time.monotonic() - self._t0 < connect_at:
+            return CommandResult(returncode=1)
         block = 30.0 if timeout is None else timeout
         if answer_at is not None:
             block = min(block, max(0.0, answer_at - (time.monotonic() - self._t0)))
@@ -126,6 +130,17 @@ class _CefnetdSim:
         if answer_at is not None and time.monotonic() - self._t0 >= answer_at:
             return CommandResult(returncode=0, stdout=STATUS_REPORT)
         return CommandResult(returncode=None, timed_out=True)
+
+
+# A host whose cefnetd never binds its socket (crashed, or never launched).
+DOWN = (None, None)
+
+
+@pytest.fixture
+def short_connect_window():
+    """Count a probe as connected after 20 ms, to fit sub-second timeouts."""
+    with patch.object(cefore_mod, "CEFNETD_CONNECT_WINDOW", 0.02):
+        yield
 
 
 class TestWaitReady:
@@ -150,40 +165,65 @@ class TestWaitReady:
         # The old host-by-host wait gave h1 its own timeout after h0's ran
         # out, so a cefnetd answering at 1.5 timeouts was ready. The
         # concurrent wait must not be stricter.
-        sim = _CefnetdSim({"h0": None, "h1": 0.3, "h2": 0.0})
+        sim = _CefnetdSim({"h0": DOWN, "h1": (0.3, 0.3), "h2": (0.0, 0.0)})
         fleet = _fleet(sim, cefnetd_timeout=0.2)
         assert fleet.wait_ready() == ["h0"]
 
     def test_slow_staggered_startup_is_ready_while_hosts_keep_answering(self):
-        # CPU contention: cefnetds answer one after another, the last well
-        # past one timeout, but never more than one timeout apart.
-        sim = _CefnetdSim({"h0": 0.15, "h1": 0.3, "h2": 0.45})
+        # CPU contention (12 cefnetds on one core answered over 29 s): each
+        # binds its socket at once, and they answer one after another, the
+        # last well past one timeout.
+        sim = _CefnetdSim({"h0": (0.0, 0.15), "h1": (0.0, 0.3), "h2": (0.0, 0.45)})
         fleet = _fleet(sim, cefnetd_timeout=0.2)
         assert fleet.wait_ready() == []
 
-    def test_wedged_cefnetds_cost_at_most_one_timeout_per_host(self):
-        # The probes block like cefctrl on a cefnetd that never answers, so an
-        # unbounded probe would hang here instead of timing out.
-        sim = _CefnetdSim({"h0": None, "h1": None, "h2": None})
+    def test_connected_host_that_answers_after_the_timeout_is_ready(self):
+        # h2's cefnetd accepts the probe's connection at once but stalls
+        # (CPU starvation) and answers at 5 timeouts. The old wait's
+        # cefstatus blocked until that answer, so the host was ready.
+        sim = _CefnetdSim({"h0": (0.0, 0.0), "h1": (0.0, 0.0), "h2": (0.0, 0.5)})
         fleet = _fleet(sim, cefnetd_timeout=0.1)
-        started = time.monotonic()
-        assert fleet.wait_ready() == ["h0", "h1", "h2"]
-        assert time.monotonic() - started < 1.0
-        assert None not in sim.timeouts
+        assert fleet.wait_ready() == []
 
-    def test_one_dead_host_costs_one_timeout_after_the_last_ready_host(self):
-        # h2's first probe starts while all three hosts are still waiting
-        # (give-up time 0.9 s); it must not keep that bound once h0 and h1
-        # answer at 0.1 s and pull the give-up time in to 0.4 s.
-        sim = _CefnetdSim({"h0": 0.1, "h1": 0.1, "h2": None})
+    def test_host_connecting_while_another_awaits_its_answer_is_ready(
+        self, short_connect_window
+    ):
+        # h1 connects at once and answers at 0.8 s; h2 only binds its socket
+        # at 0.7 s, past the first give-up time (3 x 0.2 s). The old wait sat
+        # in h1's cefstatus until 0.8 s and then gave h2 its own timeout, so
+        # h2 was ready; a probe waiting for an answer must hold the others.
+        sim = _CefnetdSim({"h0": DOWN, "h1": (0.0, 0.8), "h2": (0.7, 0.7)})
+        fleet = _fleet(sim, cefnetd_timeout=0.2)
+        assert fleet.wait_ready() == ["h0"]
+
+    def test_host_that_never_connects_gives_up_after_one_timeout(self):
+        # A missing socket fails each probe at once, so the 60 s answer cap
+        # never applies. h2's first probes start while all three hosts are
+        # still waiting (give-up time 0.9 s); it must not keep that bound
+        # once h0 and h1 answer at 0.1 s and pull the give-up time to 0.4 s.
+        sim = _CefnetdSim({"h0": (0.1, 0.1), "h1": (0.1, 0.1), "h2": DOWN})
         fleet = _fleet(sim, cefnetd_timeout=0.3)
         started = time.monotonic()
         assert fleet.wait_ready() == ["h2"]
-        assert time.monotonic() - started < 0.6
+        assert time.monotonic() - started < 0.9
+
+    def test_wedged_cefnetds_are_given_up_at_the_answer_cap(self, short_connect_window):
+        # The probes block like cefctrl on a cefnetd that accepted and never
+        # answers, so an unbounded probe would hang here (30 s in the sim).
+        sim = _CefnetdSim({"h0": (0.0, None), "h1": (0.0, None), "h2": (0.0, None)})
+        fleet = _fleet(sim, cefnetd_timeout=0.1)
+        started = time.monotonic()
+        with patch("src.runtime.daemon_fleet.CEFNETD_ANSWER_CAP", 0.4):
+            assert fleet.wait_ready() == ["h0", "h1", "h2"]
+        assert 0.4 <= time.monotonic() - started < 2.0
+        assert set(sim.timeouts) == {0.4}
 
     def test_interrupt_stops_every_host_wait_promptly(self):
         # Ctrl-C must not wait out the other hosts' (long) timeouts.
-        sim = _CefnetdSim({"h0": None, "h1": None, "h2": None}, interrupt="h0")
+        sim = _CefnetdSim(
+            {"h0": (0.0, None), "h1": (0.0, None), "h2": (0.0, None)},
+            interrupt="h0",
+        )
         fleet = _fleet(sim, cefnetd_timeout=30)
         started = time.monotonic()
         with pytest.raises(KeyboardInterrupt):

@@ -516,6 +516,14 @@ class TestDaemonRunnerInjection:
             is False
         )
 
+    def test_wait_for_cefnetd_lets_a_connected_probe_outlast_the_timeout(self):
+        # The timeout limits connecting; a probe cefnetd accepted waits for
+        # the answer up to the answer cap, as the old unbounded cefstatus did.
+        fake = FakeCommandRunner()
+        fake.script_run(stdout="CCNx Version     : 1\n")
+        assert cefore_mod.wait_for_cefnetd(None, 3, timeout=10, runner=fake) is True
+        assert fake.runs[0]["timeout"] == cefore_mod.CEFNETD_ANSWER_CAP
+
     def test_wait_for_cefnetd_judges_the_report_not_the_exit_code(self):
         # A report that arrives just as the probe is killed exits -15.
         fake = FakeCommandRunner()
@@ -564,11 +572,16 @@ class TestWaitForCefnetdRealProcesses:
     the whole process group, not just the process it started.
     """
 
-    def test_probe_with_a_hung_child_returns_at_the_deadline(self, tmp_path):
+    def test_probe_with_a_hung_child_returns_at_the_answer_cap(self, tmp_path):
         net = _NetnsNet([_probe_script(tmp_path, "sleep 30; :")])
         runner = MininetCommandRunner(net)
         started = time.monotonic()
-        assert cefore_mod.wait_for_cefnetd(net, 3, timeout=0.5, runner=runner) is False
+        assert (
+            cefore_mod.wait_for_cefnetd(
+                net, 3, timeout=0.2, runner=runner, answer_cap=0.5
+            )
+            is False
+        )
         assert time.monotonic() - started < 3
 
     def test_report_that_arrived_before_the_deadline_counts(self, tmp_path):
@@ -578,5 +591,10 @@ class TestWaitForCefnetdRealProcesses:
         net = _NetnsNet([_probe_script(tmp_path, body)])
         runner = MininetCommandRunner(net)
         started = time.monotonic()
-        assert cefore_mod.wait_for_cefnetd(net, 3, timeout=0.5, runner=runner) is True
+        assert (
+            cefore_mod.wait_for_cefnetd(
+                net, 3, timeout=0.5, runner=runner, answer_cap=0.5
+            )
+            is True
+        )
         assert time.monotonic() - started < 3
