@@ -24,6 +24,7 @@
   - [Timed Events (YAML)](#timed-events-yaml)
   - [compute_call Events](#compute_call-events)
   - [Events under ceforeemu-connect](#events-under-ceforeemu-connect)
+  - [Native get/put runner (native_content_runner)](#native-getput-runner-native_content_runner)
   - [Monitoring](#monitoring)
   - [Cache Configuration (cache_config)](#cache-configuration-cache_config)
   - [Failure Scenarios (failure_scenarios)](#failure-scenarios-failure_scenarios)
@@ -267,6 +268,24 @@ Related behavior:
 ### Events under ceforeemu-connect
 
 `ceforeemu-connect` uses `put` and `pubsub_pub` events only to identify publishers, program URI-specific FIB entries, and seed publications before opening its CLI. It warns and does not automatically execute `get`, `pubsub_sub`, or `ccninfo` events. Legacy top-level content keys are not restored.
+
+### Native get/put runner (native_content_runner)
+
+By default every content op runs as a Cefore CLI process on one worker thread. Cefore 0.12.0's `cefgetfile` and `cefputfile` each sleep 1 s before they exit, so `get`/`put` events scheduled close together start seconds late. Set `native_content_runner` to the path of a `ceforeemu-runner` binary (built from the ferrocef repo with `cargo build --release -p ceforeemu-runner`) to send `get` and `put` events to that one process instead. Each op then starts when its event fires:
+
+```yaml
+native_content_runner: /path/to/ferrocef/target/release/ceforeemu-runner
+```
+
+The CLI flag is `--native-content-runner PATH` (disaster only). Leave the key out or set it to `null` to keep the CLI path. An empty string is a config error.
+
+- results.json rows keep the CLI path's shape, `out_file` and `log_file`. The log file holds the runner's JSON result line. When a get succeeds, the log file also gets the line `[ceforeemu-runner] Completed to get all the chunks.`, so `ceforeemu-log` judges it the way it judges a `cefgetfile` log. `exit_code` is `0` for ok, `1` for a failed op, `-15` for an op that was cancelled when `wait_all` hit its deadline or the experiment stopped, and `null` when the runner crashed or never answered.
+- `pubsub_sub`, `pubsub_pub` and `ccninfo` stay on the CLI worker. A `get` or `put` that sets `valid_algo`, `port_num`, `owner_only` or `sg` also stays there, because the runner has no equivalent for those flags. So does a `put` whose `expiry` or `cache_time` has a fractional part (`10.5`): the runner takes whole seconds only. A whole-number float such as `3000.0` goes to the runner.
+- At most 32 ops are in flight per host (cefnetd accepts at most 64 app faces). Further ops queue in submission order. Gets of one URI on one host write the same `out_file`, so they run one at a time: the next one starts only after the previous one's record is written, because the runner deletes an existing `out_file` when a get starts. Other ops on that host may start ahead of a waiting one.
+- That hold-back covers native gets only. A `get` that stays on the CLI worker (see above) and a native `get` of the same URI on the same host can run at the same time and write the same `out_file` and log file, so one can delete or overwrite the other's output and either record can be judged from the other's file. Give such gets different URIs or hosts.
+- Ops no longer wait for each other. On the CLI worker a `get` scheduled after a `put` starts only once that put has finished. On the runner both start when their events fire, so a `get` can run before an earlier `put` of the same URI has finished publishing, and results arrive in completion order, not in event order.
+- Each op has a 60 s budget. The runner's stderr goes to `<phase>_ceforeemu-runner.stderr.log` in the run directory.
+- `ceforeemu-log` judges a native put as failed. Its put rule needs a `[cefputfile] <field> = <value>` line, and only `cefputfile` writes those; a line with that prefix from the runner would misstate who wrote it, so none is written. results.json still judges the put from its exit code. It also shows no throughput, goodput or jitter for a native get, because the runner's log line has none of `cefgetfile`'s statistics. The get's success is still judged correctly.
 
 ### Monitoring
 

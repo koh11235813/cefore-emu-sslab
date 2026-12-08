@@ -482,6 +482,20 @@ OPTION_SPECS = {
         block=("disaster",),
         cli_order=210,
     ),
+    # Opt-in: null keeps every content op on the CLI worker. A path sends
+    # timed get/put events to that ceforeemu-runner binary (ferrocef repo)
+    # instead, so they start on time rather than one by one behind
+    # cefgetfile/cefputfile's 1 s exit sleep.
+    "native_content_runner": OptionSpec(
+        "native_content_runner",
+        "str",
+        nullable=True,
+        flag="--native-content-runner",
+        metavar="PATH",
+        help="run get/put events through this ceforeemu-runner binary (default: CLI tools)",
+        block=("disaster",),
+        cli_order=220,
+    ),
     "script_log": OptionSpec(
         "script_log",
         "str",
@@ -2009,6 +2023,22 @@ def _validate_events(errors, config):
                     )
 
 
+def _validate_native_content_runner(errors, config):
+    """Reject an empty native_content_runner path.
+
+    2026-12-08 review fix: "" passed the flat str check and then meant "CLI
+    path" (DisasterScenario treats a falsy path as unset), so a config whose
+    only reason to set the key is to switch the runner on silently did not.
+    null is the one way to say "CLI path". Whether the path exists is left to
+    ContentOperationRunner.start(), which fails before any event fires: like
+    every other path key here (topo_png, script_log, put file, host_apps
+    argv), validation reads only the config, not the filesystem.
+    """
+    value = config.get("native_content_runner")
+    if isinstance(value, str) and not value.strip():
+        errors.append("native_content_runner must be a non-empty path or null")
+
+
 def validate_config(config: dict[str, Any]) -> list[str]:
     """Validate configuration and return list of errors.
 
@@ -2037,6 +2067,8 @@ def validate_config(config: dict[str, Any]) -> list[str]:
         value = config["cefnetd_timeout"]
         if not _is_number(value) or value <= 0:
             errors.append("cefnetd_timeout must be a positive number")
+
+    _validate_native_content_runner(errors, config)
 
     _validate_cache_config(errors, config, config.get("hosts"))
     _validate_forwarding_config(errors, config)

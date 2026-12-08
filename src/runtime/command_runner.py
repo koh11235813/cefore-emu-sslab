@@ -333,6 +333,83 @@ class MininetCommandRunner(CommandRunner):
             pass
 
 
+class PipedProcess:
+    """A long-lived root-namespace process spoken to over stdin/stdout pipes.
+
+    CommandRunner only knows fire-and-wait commands whose output goes to a log
+    file. A line-protocol peer such as ``ceforeemu-runner`` needs both pipes
+    open for its whole life, so this is the seam's second, narrower shape:
+    the caller gets byte-level pipe operations and a terminate that escalates,
+    never the ``Popen`` itself. stderr goes to a file because a pipe nobody
+    drains would block the peer once it fills (ceforeemu-runner logs every
+    libcefore error to stderr from its reactor thread).
+    """
+
+    def __init__(self, argv: Sequence[str], *, stderr_path: str):
+        self.argv = [str(a) for a in argv]
+        with open(stderr_path, "ab") as stderr_file:
+            # Popen dups the fd, so closing ours right away leaks nothing.
+            self._proc = subprocess.Popen(
+                self.argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                # 2026-12-08 review fix: in Python's process group a terminal
+                # Ctrl-C killed the peer at once, so ops it still ran ended
+                # with no result instead of being cancelled by the caller's
+                # cleanup. Its own session keeps terminal signals away; the
+                # owner ends it through terminate() (signals the pid itself)
+                # or stdin EOF, which also reaches it if Python dies outright.
+                start_new_session=True,
+            )
+
+    @property
+    def pid(self) -> int:
+        """The process id, for signalling or inspecting the peer from outside."""
+        return self._proc.pid
+
+    def stdout_fd(self) -> int:
+        """Raw stdout descriptor, for poll()-driven non-blocking reads."""
+        assert self._proc.stdout is not None
+        return self._proc.stdout.fileno()
+
+    def close_stdout(self) -> None:
+        """Release the stdout pipe once its reader is done with it.
+
+        The Popen object outlives the reader (the owner still reaps and
+        inspects the process), so the descriptor would otherwise stay open
+        until garbage collection, one leaked fd per runner.
+        """
+        assert self._proc.stdout is not None
+        self._proc.stdout.close()
+
+    def write(self, data: bytes) -> None:
+        """Write and flush; raises BrokenPipeError once the peer is gone."""
+        assert self._proc.stdin is not None
+        self._proc.stdin.write(data)
+        self._proc.stdin.flush()
+
+    def close_stdin(self) -> None:
+        """Send EOF; an already-closed or broken pipe is not an error here."""
+        assert self._proc.stdin is not None
+        try:
+            self._proc.stdin.close()
+        except OSError:
+            pass
+
+    def poll(self) -> Optional[int]:
+        """Exit status if the process has exited, else None; never blocks."""
+        return self._proc.poll()
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        """Reap the process; raises subprocess.TimeoutExpired on timeout."""
+        return self._proc.wait(timeout=timeout)
+
+    def terminate(self) -> None:
+        """SIGTERM, then SIGKILL if the process does not exit within 2 s."""
+        _terminate_proc(self._proc)
+
+
 class _FakeHandle(CommandHandle):
     def __init__(self, node, argv, log_path, cwd=None):
         super().__init__(node, argv, log_path)

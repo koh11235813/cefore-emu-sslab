@@ -21,6 +21,15 @@ from .cefore import (
     start_cefsubfile,
 )
 from .command_runner import MininetCommandRunner
+from .native_runner import (
+    NATIVE_OP_TYPES,
+    NativeOp,
+    NativeOutcome,
+    NativeRunnerClient,
+    build_request,
+    cli_only_options,
+    op_log_text,
+)
 from .result_detect import (
     clear_sub_output_artifacts,
     detect_ccninfo_success,
@@ -29,6 +38,16 @@ from .result_detect import (
     detect_put_success,
     detect_sub_success,
 )
+
+# cefputfile settings a put event may leave out. Both the CLI path (_do_put)
+# and the native runner path (_submit_native) fill them from this one table,
+# so a put publishes the same file with the same lifetimes on either path.
+PUT_DEFAULTS = {"file": "./sample-putfile", "expiry": 3000, "cache_time": 3000}
+
+
+def with_put_defaults(event):
+    """Return the put event with PUT_DEFAULTS filled in where it is silent."""
+    return {**PUT_DEFAULTS, **event}
 
 
 class ContentOperationRunner:
@@ -45,6 +64,10 @@ class ContentOperationRunner:
     get events run cefgetfile and record results.
     put events run cefputfile and record a put Verdict row (exit code only).
     ccninfo events run ccninfo and record a CcninfoVerdict row.
+
+    With ``native_runner`` set, get and put skip the worker queue and go to
+    the ceforeemu-runner process (native_runner.py) the moment they are
+    submitted; their rows keep the CLI path's shape and paths.
     """
 
     _HANDLERS: dict[str, str] = {
@@ -66,6 +89,7 @@ class ContentOperationRunner:
         pub_lifetime_by_uri=None,
         phase="event",
         runner=None,
+        native_runner=None,
     ):
         self._net = net
         self._runner = runner or MininetCommandRunner(net)
@@ -85,13 +109,38 @@ class ContentOperationRunner:
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="ContentOpRunner"
         )
+        # Opt-in (config key native_content_runner): get/put go to the
+        # ceforeemu-runner process the moment they are submitted, so they
+        # neither wait behind each other on the single CLI worker nor pay
+        # cefgetfile/cefputfile's 1 s exit sleep. None keeps every op on the
+        # CLI worker, exactly as before the runner existed.
+        self._native = (
+            NativeRunnerClient(
+                str(native_runner),
+                stderr_path=str(self._run_dir / f"{phase}_ceforeemu-runner.stderr.log"),
+            )
+            if native_runner
+            else None
+        )
+        self._native_seq = 0
 
     def start(self):
-        """Start the background worker thread."""
+        """Start the background worker thread (and the native runner, if set)."""
+        if self._native is not None:
+            self._native.start()
         self._thread.start()
 
     def submit(self, op_type, event):
-        """Enqueue a content operation (non-blocking)."""
+        """Hand a content operation to its executor (non-blocking)."""
+        if self._native is not None and op_type in NATIVE_OP_TYPES:
+            cli_only = cli_only_options(op_type, event)
+            if not cli_only:
+                self._submit_native(op_type, event)
+                return
+            info(
+                f"[content_runner] {op_type} h{event['host']} uri={event['uri']} "
+                f"uses {', '.join(cli_only)}; running it on the CLI path\n"
+            )
         self._queue.put((op_type, event))
 
     def wait_all(self, timeout=None):
@@ -108,9 +157,15 @@ class ContentOperationRunner:
                     completed = False
                     break
                 self._queue.all_tasks_done.wait(timeout=remaining)
+        if self._native is not None and not self._native.wait(deadline):
+            completed = False
         if not completed:
             self._cancel_event.set()
             self._discard_queued_items()
+            if self._native is not None:
+                # Same contract as the CLI worker: queued ops are dropped and
+                # in-flight ones end recorded as cancelled.
+                self._native.cancel()
 
         # Also wait for any leftover pending subs (no matching pub arrived).
         with self._pending_subs_lock:
@@ -135,6 +190,8 @@ class ContentOperationRunner:
         self._cancel_event.set()
         self._stop_event.set()
         self._discard_queued_items()
+        if self._native is not None:
+            self._native.close()
         self._queue.put(None)
         self._thread.join(timeout=15)
         with self._pending_subs_lock:
@@ -196,9 +253,10 @@ class ContentOperationRunner:
     # ------------------------------------------------------------------
 
     def _do_put(self, event):
+        event = with_put_defaults(event)
         host = int(event["host"])
         uri = event["uri"]
-        infile = event.get("file", "./sample-putfile")
+        infile = event["file"]
         log_path = self._log_path("cefputfile", host, uri)
         down_hosts = self._flap_state.snapshot()
         info(f"[content_runner] put h{host} uri={uri}\n")
@@ -209,13 +267,17 @@ class ContentOperationRunner:
             file_path=infile,
             rate=event.get("rate"),
             block_size=event.get("block_size"),
-            expiry=event.get("expiry", 3000),
-            cache_time=event.get("cache_time", 3000),
+            expiry=event["expiry"],
+            cache_time=event["cache_time"],
             valid_algo=event.get("valid_algo"),
             port_num=event.get("port_num"),
             log_name=str(log_path),
             cancel_event=self._cancel_event,
         )
+        self._record_put(host, uri, log_path, exit_code, down_hosts)
+
+    def _record_put(self, host, uri, log_path, exit_code, down_hosts):
+        """Record a put row; shared by the CLI and native paths."""
         verdict = detect_put_success(exit_code)
         self._sink.record_content(
             "put",
@@ -234,11 +296,13 @@ class ContentOperationRunner:
     # get
     # ------------------------------------------------------------------
 
+    def _get_out_path(self, host, uri):
+        return self._run_dir / f"{self._phase}_recvfile_h{host}_{safe_uri_label(uri)}"
+
     def _do_get(self, event):
         host = int(event["host"])
         uri = event["uri"]
-        label = safe_uri_label(uri)
-        out_path = self._run_dir / f"{self._phase}_recvfile_h{host}_{label}"
+        out_path = self._get_out_path(host, uri)
         log_path = self._log_path("cefgetfile", host, uri)
         down_hosts = self._flap_state.snapshot()
         info(f"[content_runner] get h{host} uri={uri}\n")
@@ -256,6 +320,12 @@ class ContentOperationRunner:
             log_name=str(log_path),
             cancel_event=self._cancel_event,
         )
+        self._record_get(event, out_path, log_path, exit_code, down_hosts)
+
+    def _record_get(self, event, out_path, log_path, exit_code, down_hosts):
+        """Record a get row; shared by the CLI and native paths."""
+        host = int(event["host"])
+        uri = event["uri"]
         verdict = detect_get_success(log_path, out_path, exit_code)
         publisher_host = event.get("publisher_host") or self._uri_publishers.get(uri)
         self._sink.record_content(
@@ -269,6 +339,68 @@ class ContentOperationRunner:
             exit_code=exit_code,
             down_hosts=down_hosts,
             publisher_host=publisher_host,
+        )
+
+    # ------------------------------------------------------------------
+    # get/put on the native runner
+    # ------------------------------------------------------------------
+
+    def _submit_native(self, op_type, event):
+        """Send a get/put to ceforeemu-runner; its outcome records the row.
+
+        Records keep the CLI path's shape and paths: the same out_file and
+        log_file names, the same Verdict rules (see native_runner.op_log_text
+        for what the log file holds), and down_hosts snapshotted when the op
+        starts. For the runner that is when the request is sent, which can be
+        later than now: an op waits in the client while its host is at the
+        in-flight cap or another get writes its out_file.
+        """
+        host = int(event["host"])
+        uri = event["uri"]
+        cmd = "cefgetfile" if op_type == "get" else "cefputfile"
+        log_path = self._log_path(cmd, host, uri)
+        out_path = self._get_out_path(host, uri) if op_type == "get" else None
+        # 2026-12-08 review fix: taken at submit, the snapshot missed hosts
+        # that went down while the op waited in the client's queue.
+        sent_down_hosts: list = []
+
+        def mark_sent() -> None:
+            sent_down_hosts.append(self._flap_state.snapshot())
+
+        self._native_seq += 1
+        op_id = f"{self._phase}-{self._native_seq}"
+        request = build_request(
+            op_type,
+            with_put_defaults(event) if op_type == "put" else event,
+            op_id=op_id,
+            # conf_dir must be absolute: the runner resolves it against its
+            # own cwd, and a wrong dir would reach the wrong cefnetd.
+            conf_dir=os.path.abspath(f"h{host}"),
+            out_file=str(out_path.resolve()) if out_path is not None else None,
+        )
+
+        def record(outcome: NativeOutcome) -> None:
+            # An op that failed before it was ever sent (the runner was
+            # already gone) never started; its end is the closest moment.
+            down_hosts = (
+                sent_down_hosts[0] if sent_down_hosts else self._flap_state.snapshot()
+            )
+            log_path.write_text(op_log_text(op_type, outcome), encoding="utf-8")
+            if op_type == "get":
+                self._record_get(event, out_path, log_path, outcome.exit_code, down_hosts)
+            else:
+                self._record_put(host, uri, log_path, outcome.exit_code, down_hosts)
+
+        info(f"[content_runner] {op_type} h{host} uri={uri} -> ceforeemu-runner {op_id}\n")
+        self._native.submit(
+            NativeOp(
+                op_id=op_id,
+                host=host,
+                request=request,
+                on_outcome=record,
+                on_send=mark_sent,
+                exclusive=request.get("out_file"),
+            )
         )
 
     # ------------------------------------------------------------------

@@ -807,6 +807,7 @@ def test_config_option_keys_preserves_current_order_and_excludes_special_merge()
         "warmup_gets",
         "host_apps",
         "webui_port",
+        "native_content_runner",
         "script_log",
     )
 
