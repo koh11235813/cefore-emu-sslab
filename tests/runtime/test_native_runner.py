@@ -414,7 +414,7 @@ def test_config_key_must_be_a_string_or_null():
 
 
 # ---------------------------------------------------------------------------
-# process plumbing: fds, reader failures
+# process plumbing: fds, reader failures, sessions
 # ---------------------------------------------------------------------------
 
 
@@ -486,3 +486,16 @@ def test_close_releases_both_pipes(tmp_path, runner_bin):
     client.start()
     client.close()
     assert _open_fd_count() == before
+
+
+def test_runner_runs_in_its_own_session(tmp_path, runner_bin):
+    # Terminal Ctrl-C signals the foreground process group; the runner must
+    # not get it, so stop() can still record in-flight ops as cancelled.
+    client = NativeRunnerClient(runner_bin, stderr_path=str(tmp_path / "stderr.log"))
+    client.start()
+    try:
+        assert client._proc is not None
+        assert os.getsid(client._proc.pid) != os.getsid(0)
+    finally:
+        client.close()
+    assert client._proc.poll() == 0

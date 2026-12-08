@@ -354,7 +354,19 @@ class PipedProcess:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=stderr_file,
+                # 2026-12-08 review fix: in Python's process group a terminal
+                # Ctrl-C killed the peer at once, so ops it still ran ended
+                # with no result instead of being cancelled by the caller's
+                # cleanup. Its own session keeps terminal signals away; the
+                # owner ends it through terminate() (signals the pid itself)
+                # or stdin EOF, which also reaches it if Python dies outright.
+                start_new_session=True,
             )
+
+    @property
+    def pid(self) -> int:
+        """The process id, for signalling or inspecting the peer from outside."""
+        return self._proc.pid
 
     def stdout_fd(self) -> int:
         """Raw stdout descriptor, for poll()-driven non-blocking reads."""
