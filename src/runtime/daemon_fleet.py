@@ -235,9 +235,10 @@ class DaemonFleet:
         # does not first sit out every other host's remaining timeout.
         stop = threading.Event()
         # Hard ceiling: one timeout plus one answer cap per host, the old
-        # worst case with cefctrl's 600 s replaced by the cap. Only holds
-        # that keep ending before the cap (cefnetds that accept and close
-        # without answering) reach it; at it every probe in flight is killed
+        # worst case with cefctrl's 600 s replaced by the cap. Only chains of
+        # holds that each end before the cap reach it (cefnetds that accept
+        # and close without answering, or hosts that each answer just inside
+        # the cap one after another); at it every probe in flight is killed
         # and every host not yet ready is given up, so no wait runs past it.
         ceiling = threading.Timer(
             len(self.node_names) * (self._cefnetd_timeout + answer_cap), stop.set
