@@ -357,9 +357,19 @@ class PipedProcess:
             )
 
     def stdout_fd(self) -> int:
-        """Raw stdout descriptor, for select()-driven non-blocking reads."""
+        """Raw stdout descriptor, for poll()-driven non-blocking reads."""
         assert self._proc.stdout is not None
         return self._proc.stdout.fileno()
+
+    def close_stdout(self) -> None:
+        """Release the stdout pipe once its reader is done with it.
+
+        The Popen object outlives the reader (the owner still reaps and
+        inspects the process), so the descriptor would otherwise stay open
+        until garbage collection, one leaked fd per runner.
+        """
+        assert self._proc.stdout is not None
+        self._proc.stdout.close()
 
     def write(self, data: bytes) -> None:
         """Write and flush; raises BrokenPipeError once the peer is gone."""
@@ -376,6 +386,7 @@ class PipedProcess:
             pass
 
     def poll(self) -> Optional[int]:
+        """Exit status if the process has exited, else None; never blocks."""
         return self._proc.poll()
 
     def wait(self, timeout: Optional[float] = None) -> int:

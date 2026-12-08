@@ -7,6 +7,7 @@ test are the ones production uses.
 """
 
 import os
+import resource
 import signal
 import sys
 import time
@@ -20,6 +21,7 @@ from src.core.artifacts import content_log_name, safe_uri_label
 from src.core.config.validator import validate_config
 from src.core.flap_state import FlapState
 from src.runtime.command_runner import FakeCommandRunner
+from src.runtime import native_runner
 from src.runtime.content_ops import ContentOperationRunner
 from src.runtime.native_runner import (
     NativeOp,
@@ -409,3 +411,78 @@ def test_config_key_must_be_a_string_or_null():
     )
     assert validate_config({"native_content_runner": None}) == []
     assert validate_config({"native_content_runner": "/opt/ceforeemu-runner"}) == []
+
+
+# ---------------------------------------------------------------------------
+# process plumbing: fds, reader failures
+# ---------------------------------------------------------------------------
+
+
+def _open_fd_count():
+    return len(os.listdir("/proc/self/fd"))
+
+
+def test_reader_handles_a_stdout_fd_above_1024(tmp_path, runner_bin):
+    # Mininet raises RLIMIT_NOFILE and keeps pty fds per node, so on a large
+    # topology the runner's stdout pipe lands past select()'s FD_SETSIZE.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 2048:
+        pytest.skip(f"RLIMIT_NOFILE hard limit {hard} cannot reach fd 1024")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
+    fillers = []
+    try:
+        while not fillers or fillers[-1] < 1100:
+            fillers.append(os.open(os.devnull, os.O_RDONLY))
+        outcomes = _Outcomes()
+        client = NativeRunnerClient(runner_bin, stderr_path=str(tmp_path / "stderr.log"))
+        client.start()
+        assert client._proc is not None
+        assert client._proc.stdout_fd() >= 1024
+        client.submit(outcomes.op("op0", 0, tmp_path=tmp_path))
+        assert client.wait(time.monotonic() + 5) is True
+        client.close()
+    finally:
+        for fd in fillers:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert [(op_id, o.ok, o.exit_code) for op_id, o in outcomes.items] == [
+        ("op0", True, 0)
+    ]
+
+
+def test_reader_error_fails_pending_ops_and_stops_the_runner(tmp_path, runner_bin):
+    # The fake answers the op; reading that answer is what fails.
+    outcomes = _Outcomes()
+    client = NativeRunnerClient(runner_bin, stderr_path=str(tmp_path / "stderr.log"))
+    client.start()
+    assert client._proc is not None
+    stdout_fd = client._proc.stdout_fd()
+    real_read = os.read
+
+    def failing_read(fd, size):
+        if fd == stdout_fd:
+            raise OSError(5, "Input/output error")
+        return real_read(fd, size)
+
+    # Patched after start(): Popen's own spawn handshake uses os.read too.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(native_runner.os, "read", failing_read)
+        client.submit(outcomes.op("op0", 0, tmp_path=tmp_path))
+        assert client.wait(time.monotonic() + 3) is True
+    client.close()
+    [(op_id, outcome)] = outcomes.items
+    assert (op_id, outcome.ok, outcome.exit_code) == ("op0", False, None)
+    assert outcome.detail == (
+        "[ceforeemu-runner] no result: reading the runner's output failed "
+        "([Errno 5] Input/output error); runner terminated"
+    )
+    # A runner whose results can no longer be read must not keep running ops.
+    assert client._proc.poll() is not None
+
+
+def test_close_releases_both_pipes(tmp_path, runner_bin):
+    before = _open_fd_count()
+    client = NativeRunnerClient(runner_bin, stderr_path=str(tmp_path / "stderr.log"))
+    client.start()
+    client.close()
+    assert _open_fd_count() == before

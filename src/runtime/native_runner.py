@@ -432,12 +432,41 @@ class NativeRunnerClient:
     # ------------------------------------------------------------------
 
     def _read_loop(self) -> None:
+        """Reader thread: record results until stdout closes, then settle.
+
+        Whatever ends the loop, EOF or an exception, the finally block
+        releases stdout and settles every op the runner still owed (which also
+        stops the writer), so a reader fault never leaves wait() blocked on
+        ops nobody would record.
+        """
         assert self._proc is not None
-        fd = self._proc.stdout_fd()
+        proc = self._proc
+        reason = "reader thread stopped unexpectedly"
+        try:
+            self._read_results(proc.stdout_fd())
+            reason = f"runner exited with status {proc.wait()}"
+        except Exception as exc:
+            # Results the runner still sends can no longer be read, so its
+            # ops would run unobserved; end it and count them as failed.
+            info(f"[native_runner] reading runner output failed: {exc!r}\n")
+            proc.terminate()
+            reason = f"reading the runner's output failed ({exc}); runner terminated"
+        finally:
+            proc.close_stdout()
+            self._on_exit(reason)
+
+    def _read_results(self, fd: int) -> None:
+        """Hand each complete stdout line to _handle_line until EOF, waking
+        every _WATCHDOG_TICK_S to expire ops whose result never came."""
+        # 2026-12-08 review fix: select.select() raises ValueError for fds
+        # >= 1024 (FD_SETSIZE). Mininet raises RLIMIT_NOFILE and keeps pty
+        # fds per node, so a ~510-node run puts this pipe past it and the
+        # reader died before recording a single op. poll() has no fd ceiling.
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
         buffered = b""
         while True:
-            readable, _, _ = select.select([fd], [], [], _WATCHDOG_TICK_S)
-            if readable:
+            if poller.poll(_WATCHDOG_TICK_S * 1000):
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     break
@@ -451,7 +480,6 @@ class NativeRunnerClient:
             info(
                 f"[native_runner] runner exited mid-line; ignored {buffered[:200]!r}\n"
             )
-        self._on_exit(self._proc.wait())
 
     def _handle_line(self, line: bytes) -> None:
         try:
@@ -515,8 +543,12 @@ class NativeRunnerClient:
             info(f"[native_runner] {entry.op.op_id} lost: {reason}\n")
             self._finish(entry.op, lost_outcome(reason))
 
-    def _on_exit(self, returncode: int) -> None:
-        """Settle every op the runner still owed once its stdout closed."""
+    def _on_exit(self, reason: str) -> None:
+        """Settle every op the runner still owed once its stdout is done.
+
+        ``reason`` says why no result will come; it becomes the lost ops'
+        detail. Ops of a cancelled runner are recorded cancelled instead.
+        """
         with self._cond:
             cancelled = self._state is _State.CANCELLED
             if not cancelled:
@@ -531,13 +563,10 @@ class NativeRunnerClient:
             outcome = cancelled_outcome("wait_all deadline or stop before a result")
             pending = in_flight
         else:
-            outcome = lost_outcome(f"runner exited with status {returncode}")
+            outcome = lost_outcome(reason)
             pending = in_flight + queued
             if pending:
-                info(
-                    f"[native_runner] runner exited with status {returncode}; "
-                    f"failing {len(pending)} pending ops\n"
-                )
+                info(f"[native_runner] {reason}; failing {len(pending)} pending ops\n")
         for op in pending:
             self._finish(op, outcome)
         # Unblock a writer still waiting for lines after an unexpected exit.
