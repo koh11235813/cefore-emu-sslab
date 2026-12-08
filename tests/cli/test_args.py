@@ -159,6 +159,7 @@ _CONNECT_DESTS = {
     "config",
     "topo_png",
     "script_log",
+    "ceforeemu_net",
     "no_script_log",
     "topo_layout",
     "num",

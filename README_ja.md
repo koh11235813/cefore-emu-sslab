@@ -25,6 +25,7 @@
   - [compute_call イベント](#compute_call-イベント)
   - [ceforeemu-connect でのイベント](#ceforeemu-connect-でのイベント)
   - [ネイティブ get/put ランナー (native_content_runner)](#ネイティブ-getput-ランナー-native_content_runner)
+  - [ネットワークバックエンド (ceforeemu_net)](#ネットワークバックエンド-ceforeemu_net)
   - [モニタリング](#モニタリング)
   - [キャッシュ設定 (cache_config)](#キャッシュ設定-cache_config)
   - [障害シナリオ (failure_scenarios)](#障害シナリオ-failure_scenarios)
@@ -286,6 +287,24 @@ CLI フラグは `--native-content-runner PATH`（disaster のみ）。キーを
 - 操作どうしは互いを待たない。CLI ワーカーでは `put` の後に予定した `get` はその put の終了後に始まる。ランナーでは両方ともイベント発火時に始まるので、同じ URI の先行 `put` の公開が終わる前に `get` が動くことがあり、結果はイベント順ではなく完了順に届く。
 - 各操作の制限時間は 60 秒。ランナーの stderr は実行ディレクトリの `<phase>_ceforeemu-runner.stderr.log` に出る。
 - `ceforeemu-log` はネイティブ put を失敗と判定する。put の判定には `[cefputfile] <項目> = <値>` の行が要るが、これを書くのは `cefputfile` だけで、ランナーがこの接頭辞で書くと書き手を偽ることになるため書かない。results.json では put は終了コードで正しく判定される。ネイティブ get についても、ランナーのログ行には `cefgetfile` の統計がないため、スループット・グッドプット・ジッタは表示されない。get の成否の判定は正しく行われる。
+
+### ネットワークバックエンド (ceforeemu_net)
+
+既定では実験ネットワークを Mininet が作る。`ceforeemu_net` に `ceforeemu-net` バイナリ（ferrocef リポジトリで `cargo build --release -p ceforeemu-net -p ceforeemu-shell`）のパスを指定すると、同じネットワークをそれで作る。ホスト（`hN`、1 つずつネットワーク名前空間）、スイッチ（`sM`、Linux ブリッジ）、インタフェース（`hN-ethK`）は同じで、OVS もコントローラも使わず、数秒ではなく数ミリ秒で作れる。
+
+```yaml
+ceforeemu_net: /path/to/ferrocef/target/release/ceforeemu-net
+```
+
+CLI フラグは `--ceforeemu-net PATH`（disaster と `ceforeemu-connect`）。キーを省略するか `null` にすると Mininet のまま。空文字列は設定エラーになる。
+
+- アドレス、FIB、デーモン、イベント、結果は変わらない。ホストのコマンドは `ceforeemu-net exec hN --` 経由で実行し、Mininet のホストと同じくネットワーク名前空間だけを切り替える。results.json と monitor.json の形も同じ。
+- `link_down`/`link_up`、`host_down`/`host_up`（と `failure_scenarios`）、`bw_set`、`--bw` は `ceforeemu-net link` と `ceforeemu-net bw` を使う。
+- 実行ディレクトリに、作ったトポロジ `ceforeemu-net-topo.json` が残る。
+- `--no-cli` がなければ、最後に Mininet の CLI ではなく `ceforeemu-shell`（`ceforeemu-net` バイナリと同じディレクトリにあるもの）が開く。見つからなければシェルを飛ばす。
+- 後始末は `ceforeemu-net down` で、ホストに残ったプロセスも止める。`mn -c` は実行しない。
+- `bridges`、`--bridge`、`ext` はまだ使えない。指定すると設定エラーになる。
+- `linear` と `mesh` サブコマンドは Mininet のまま。
 
 ### モニタリング
 

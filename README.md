@@ -25,6 +25,7 @@
   - [compute_call Events](#compute_call-events)
   - [Events under ceforeemu-connect](#events-under-ceforeemu-connect)
   - [Native get/put runner (native_content_runner)](#native-getput-runner-native_content_runner)
+  - [Network backend (ceforeemu_net)](#network-backend-ceforeemu_net)
   - [Monitoring](#monitoring)
   - [Cache Configuration (cache_config)](#cache-configuration-cache_config)
   - [Failure Scenarios (failure_scenarios)](#failure-scenarios-failure_scenarios)
@@ -286,6 +287,24 @@ The CLI flag is `--native-content-runner PATH` (disaster only). Leave the key ou
 - Ops no longer wait for each other. On the CLI worker a `get` scheduled after a `put` starts only once that put has finished. On the runner both start when their events fire, so a `get` can run before an earlier `put` of the same URI has finished publishing, and results arrive in completion order, not in event order.
 - Each op has a 60 s budget. The runner's stderr goes to `<phase>_ceforeemu-runner.stderr.log` in the run directory.
 - `ceforeemu-log` judges a native put as failed. Its put rule needs a `[cefputfile] <field> = <value>` line, and only `cefputfile` writes those; a line with that prefix from the runner would misstate who wrote it, so none is written. results.json still judges the put from its exit code. It also shows no throughput, goodput or jitter for a native get, because the runner's log line has none of `cefgetfile`'s statistics. The get's success is still judged correctly.
+
+### Network backend (ceforeemu_net)
+
+By default Mininet builds the experiment network. Set `ceforeemu_net` to the path of a `ceforeemu-net` binary (built from the ferrocef repo with `cargo build --release -p ceforeemu-net -p ceforeemu-shell`) to build the same network with it instead. It creates the same hosts (`hN`, one network namespace each), switches (`sM`, Linux bridges) and interfaces (`hN-ethK`) in milliseconds rather than seconds, without OVS or a controller:
+
+```yaml
+ceforeemu_net: /path/to/ferrocef/target/release/ceforeemu-net
+```
+
+The CLI flag is `--ceforeemu-net PATH` (disaster and `ceforeemu-connect`). Leave the key out or set it to `null` to keep Mininet. An empty string is a config error.
+
+- Addresses, FIB, daemons, events and results are unchanged: host commands run through `ceforeemu-net exec hN --`, which changes only the network namespace, as Mininet's hosts do. results.json and monitor.json keep their shape.
+- `link_down`/`link_up`, `host_down`/`host_up` (and `failure_scenarios`), `bw_set` and `--bw` use `ceforeemu-net link` and `ceforeemu-net bw`.
+- The run directory gets `ceforeemu-net-topo.json`, the topology that was built.
+- Without `--no-cli`, the run ends in `ceforeemu-shell` (looked up beside the `ceforeemu-net` binary) instead of Mininet's CLI. If it is not there, the run skips the shell.
+- Teardown is `ceforeemu-net down`, which also kills any process left in the hosts. It does not run `mn -c`.
+- Not supported yet: `bridges`, `--bridge` and `ext`. A run that sets them fails with a config error.
+- The `linear` and `mesh` subcommands still use Mininet.
 
 ### Monitoring
 

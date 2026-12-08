@@ -97,6 +97,10 @@ def bootstrap_scenario(
             "prefix_routes is not supported by the connect scenario "
             "(ceforeemu-connect); it is scoped to the disaster scenario only"
         )
+    # --bridge is CLI-only, so validate_merged_args never sees it; the
+    # validator's ceforeemu_net check covers the config-side bridges/ext.
+    if getattr(args, "ceforeemu_net", None) and getattr(args, "bridge", None):
+        errors.append("bridge is not supported with ceforeemu_net yet")
     # special_config_merge entries bypass ordinary config_option_keys() so raw
     # validation owns them. That keeps unfinished blocks like
     # forwarding_config: null visible instead of disappearing during merge.

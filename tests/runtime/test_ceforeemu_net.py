@@ -306,3 +306,92 @@ def test_cleanup_all_removes_only_this_runs_daemon_logs(net, runner, tmp_path):
         cleanup_all(net, [node_dir])
     assert sorted(p.name for p in tmp_dir.iterdir()) == ["other.log"]
     cleanup_node_dirs.assert_called_once_with([node_dir])
+
+
+# ---------------------------------------------------------------------------
+# config and scenario wiring
+# ---------------------------------------------------------------------------
+
+
+def test_config_key_accepts_a_path_or_null_and_rejects_empty():
+    from src.core.config.validator import validate_config
+
+    assert validate_config({"ceforeemu_net": None}) == []
+    assert validate_config({"ceforeemu_net": BIN}) == []
+    assert "ceforeemu_net must be a string or null" in validate_config(
+        {"ceforeemu_net": 5}
+    )
+    # "" would otherwise validate and quietly mean Mininet.
+    assert "ceforeemu_net must be a non-empty path or null" in validate_config(
+        {"ceforeemu_net": " "}
+    )
+
+
+@pytest.mark.parametrize("key", ["bridges", "ext"])
+def test_config_rejects_what_the_backend_cannot_build_yet(key):
+    from src.core.config.validator import validate_config
+
+    value = [{"switch": 0, "root_ip": "10.9.0.1/24"}] if key == "bridges" else ["h0,eth9"]
+    errors = validate_config({"ceforeemu_net": BIN, key: value})
+    assert f"{key} is not supported with ceforeemu_net yet" in errors
+    # Mininet runs keep both.
+    assert f"{key} is not supported with ceforeemu_net yet" not in validate_config(
+        {key: value}
+    )
+
+
+def test_bootstrap_rejects_cli_bridge_with_ceforeemu_net(tmp_path, capsys):
+    from tests.cli.test_bootstrap import _parse_disaster_args, _run_bootstrap
+
+    args = _parse_disaster_args(
+        tmp_path,
+        "hosts: 3\nswitches: 4\n",
+        ["--no-script-log", "--ceforeemu-net", BIN,
+         "--bridge", "s0,10.9.0.1/24,10.0.0.0/16"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        _run_bootstrap(args)
+    assert exc_info.value.code == 1
+    assert (
+        "config error: bridge is not supported with ceforeemu_net yet"
+        in capsys.readouterr().err.splitlines()
+    )
+
+
+def _mesh_scenario(tmp_path, ceforeemu_net):
+    from argparse import Namespace
+
+    from src.scenarios.config_driven_mesh import ConfigDrivenMeshScenario
+
+    class _Scenario(ConfigDrivenMeshScenario):
+        def configure(self, net): ...
+        def run_experiment(self, net): ...
+        def teardown(self, net): ...
+
+    return _Scenario(Namespace(ceforeemu_net=ceforeemu_net), run_dir=tmp_path)
+
+
+def test_scenario_builds_ceforeemu_net_when_configured(tmp_path):
+    net = _mesh_scenario(tmp_path, BIN).create_mininet(LineTopo(hosts=3))
+    assert isinstance(net, CeforeEmuNet)
+    assert net.binary == BIN
+    assert net.topo_json_path == tmp_path / "ceforeemu-net-topo.json"
+
+
+def test_scenario_keeps_tclink_mininet_by_default(tmp_path):
+    with patch(
+        "src.scenarios.config_driven_mesh.create_tclink_mininet"
+    ) as create_tclink:
+        net = _mesh_scenario(tmp_path, None).create_mininet("topo")
+    create_tclink.assert_called_once_with("topo")
+    assert net is create_tclink.return_value
+
+
+def test_run_cli_opens_the_shell_instead_of_mininet_cli(tmp_path, net):
+    from src.scenarios import base
+
+    scenario = _mesh_scenario(tmp_path, BIN)
+    with patch.object(net, "interact") as interact, patch.object(base, "CLI") as cli:
+        scenario.run_cli(net)
+    interact.assert_called_once_with()
+    cli.assert_not_called()
