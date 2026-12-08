@@ -203,9 +203,13 @@ def net_down(repo_root: Path, ceforeemu_net: Path) -> None:
     The scenario's own teardown already runs it; this covers a case that
     `timeout` killed before teardown, so the next case's `up` starts clean.
     """
-    print(f"$ sudo -n {ceforeemu_net} down")
+    # 2026-12-08 review fix: a bare `down` names ceforeemu-net's default
+    # experiment, not the one CeforeEmu builds (EXPERIMENT in
+    # src/runtime/ceforeemu_net.py), so it removed nothing.
+    argv = ["sudo", "-n", str(ceforeemu_net), "down", "--experiment", "ceforeemu"]
+    print(f"$ {' '.join(argv)}")
     result = subprocess.run(
-        ["sudo", "-n", str(ceforeemu_net), "down"],
+        argv,
         cwd=repo_root,
         check=False,
         stdout=subprocess.DEVNULL,
