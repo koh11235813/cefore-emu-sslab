@@ -15,6 +15,11 @@ Like the real runner (PutWire/GetWire's i64 fields), a request whose
 chunk/pipeline/block_size/expiry/cache_time is not a JSON integer fails with
 the runner's "bad request" error instead of running.
 
+Like the real runner, a get deletes any file already at its out_file as soon
+as it starts (ferrocef runner/src/out_file.rs, OutFile::create), so a client
+that sends a second get of one out_file too early destroys the first get's
+output before it is judged.
+
 Like the real runner, stdin EOF waits for in-flight ops, then exits 0.
 """
 
@@ -100,6 +105,13 @@ def main():
                 fh.write(line)
         request = json.loads(line)
         count += 1
+        # Before the "recv" journal line, so a test that sees "recv" knows the
+        # earlier file is already gone.
+        if request["op"] == "get":
+            try:
+                os.remove(request["out_file"])
+            except FileNotFoundError:
+                pass
         with _lock:
             _journal("recv", request)
         if MODE == "crash" and count >= CRASH_AFTER:

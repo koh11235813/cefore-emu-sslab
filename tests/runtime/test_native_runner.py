@@ -373,6 +373,74 @@ def test_gets_sharing_an_out_file_run_one_at_a_time(
     assert [r["success"] for r in sink.of_type("get")] == [True, True, True]
 
 
+def test_next_get_of_an_out_file_waits_until_the_first_is_recorded(
+    tmp_path, runner_bin, journal, monkeypatch
+):
+    # The runner deletes a get's out_file when the get starts. If the second
+    # get of one URI were sent as soon as the first one's result line came,
+    # it could delete the first get's file before the first record checked
+    # it, and a get that succeeded would be recorded as failed. The first
+    # record here waits until the second get starts (or 1 s passes), so the
+    # race happens every time unless the client holds the second get back
+    # until the first record is written.
+    monkeypatch.setenv("FAKE_RUNNER_DELAY_MS", "300")
+    record_get = ContentOperationRunner._record_get
+    first = []
+
+    def slow_record_get(self, *args, **kwargs):
+        if not first:
+            first.append(True)
+            give_up = time.monotonic() + 1.0
+            while time.monotonic() < give_up:
+                if any(e[:2] == ["recv", "event-2"] for e in _journal_entries(journal)):
+                    break
+                time.sleep(0.01)
+        return record_get(self, *args, **kwargs)
+
+    monkeypatch.setattr(ContentOperationRunner, "_record_get", slow_record_get)
+    runner, sink = _content_runner(tmp_path, runner_bin)
+    runner.start()
+    runner.submit("get", {"host": 1, "uri": URI})
+    runner.submit("get", {"host": 1, "uri": URI})
+    assert runner.wait_all(timeout=10) is True
+    runner.stop()
+
+    assert [(r["success"], r["has_output_file"]) for r in sink.of_type("get")] == [
+        (True, True),
+        (True, True),
+    ]
+
+
+def _same_file_op(outcomes, op_id, tmp_path, *, on_send=None, on_outcome=None):
+    op = outcomes.op(op_id, 1, tmp_path=tmp_path)
+    op.request["out_file"] = str(tmp_path / "shared-out")
+    return NativeOp(
+        op_id=op.op_id,
+        host=op.host,
+        request=op.request,
+        on_outcome=on_outcome or op.on_outcome,
+        exclusive=op.request["out_file"],
+        on_send=on_send,
+    )
+
+
+def test_a_raising_record_still_frees_the_out_file(tmp_path, runner_bin):
+    # A record that fails still settles its op: the next get of the same
+    # out_file runs and wait() returns.
+    outcomes = _Outcomes()
+    client = NativeRunnerClient(runner_bin, stderr_path=str(tmp_path / "stderr.log"))
+    client.start()
+
+    def broken_record(outcome):
+        raise RuntimeError("record failed")
+
+    client.submit(_same_file_op(outcomes, "o1", tmp_path, on_outcome=broken_record))
+    client.submit(_same_file_op(outcomes, "o2", tmp_path))
+    assert client.wait(time.monotonic() + 10) is True
+    client.close()
+    assert [(op_id, o.ok) for op_id, o in outcomes.items] == [("o2", True)]
+
+
 def test_down_hosts_are_taken_when_the_op_is_sent(tmp_path, runner_bin, monkeypatch):
     # The CLI path snapshots down_hosts when an op starts. A native op held
     # back (here by a get of the same out_file) starts when it is sent, so a

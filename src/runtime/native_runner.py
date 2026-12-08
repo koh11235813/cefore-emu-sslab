@@ -112,10 +112,12 @@ class NativeOp:
     host: int
     request: dict[str, Any]
     on_outcome: Callable[[NativeOutcome], None]
-    # Ops that share this key never run at the same time. A get's key is its
-    # out_file: repeated gets of one URI on one host write the same path
-    # (the CLI path's naming, kept for records), and the runner fails a get
-    # whose out_file another get in flight still writes.
+    # Ops that share this key never run at the same time: the next one is
+    # sent only after the previous one's on_outcome has returned. A get's key
+    # is its out_file: repeated gets of one URI on one host write the same
+    # path (the CLI path's naming, kept for records), the runner fails a get
+    # whose out_file another get in flight still writes, and it deletes the
+    # file a finished get left there as soon as the next get starts.
     exclusive: str | None = None
     # Called once, with the client's lock held, when the request is handed
     # to the runner: the moment the op starts, as a CLI op starts when its
@@ -284,6 +286,9 @@ class _Ledger:
 
     ``outstanding`` counts ops from submit until their outcome callback has
     returned, so wait() never returns before the last record is written.
+    ``in_flight`` holds ops awaiting a result; an op whose record is being
+    written has left it but still counts in ``in_flight_per_host`` and
+    ``busy`` until that record returns.
     """
 
     in_flight: dict[str, _InFlight] = field(default_factory=dict)
@@ -299,7 +304,8 @@ class NativeRunnerClient:
     Ops are sent as soon as they are submitted, up to ``max_in_flight_per_host``
     per host; the rest wait in a per-host FIFO and are sent, in submission
     order, as earlier ops on that host finish. An op whose ``exclusive`` key
-    is in flight waits for it (see NativeOp.exclusive). Each op ends in exactly one
+    is in flight waits for it (see NativeOp.exclusive). An op holds its slot and
+    key until its ``on_outcome`` has returned. Each op ends in exactly one
     ``on_outcome`` call, except ops still queued in Python when cancel() runs:
     those are dropped unrecorded, as the CLI worker drops ops it never started.
 
@@ -560,37 +566,48 @@ class NativeRunnerClient:
             info(f"[native_runner] bad result line ({exc}): {line[:200]!r}\n")
             return
         with self._cond:
-            entry = self._release_locked(op_id)
+            entry = self._ledger.in_flight.pop(op_id, None)
         if entry is None:
             info(f"[native_runner] result for unknown op id {op_id!r} ignored\n")
             return
         if result.get("ok") is not True:
             info(f"[native_runner] {op_id} failed: {result.get('error')}\n")
         text = line.decode(errors="replace").strip()
-        self._finish(entry.op, outcome_from_result(result, text))
+        self._finish(entry.op, outcome_from_result(result, text), sent=True)
 
-    def _release_locked(self, op_id: str) -> _InFlight | None:
-        """Take an op out of flight and send what its slot and key unblock."""
+    def _release_locked(self, op: NativeOp) -> None:
+        """Free a sent op's host slot and exclusive key, then send what they
+        unblock (lock held)."""
         ledger = self._ledger
-        entry = ledger.in_flight.pop(op_id, None)
-        if entry is None:
-            return None
-        ledger.in_flight_per_host[entry.op.host] -= 1
-        if entry.op.exclusive is not None:
-            ledger.busy.discard(entry.op.exclusive)
-        self._pump_locked(entry.op.host)
-        return entry
+        ledger.in_flight_per_host[op.host] -= 1
+        if op.exclusive is not None:
+            ledger.busy.discard(op.exclusive)
+        self._pump_locked(op.host)
 
-    def _finish(self, op: NativeOp, outcome: NativeOutcome) -> None:
-        """Record outside the lock, then count the op done."""
+    def _finish(self, op: NativeOp, outcome: NativeOutcome, *, sent: bool) -> None:
+        """Record outside the lock, then free what the op held and count it done.
+
+        The caller has already taken a sent op out of ``in_flight``, so the
+        watchdog and _on_exit cannot record it a second time; its host slot
+        and exclusive key stay held until its record is written.
+        2026-12-08 review fix: they used to be freed (and the next op sent)
+        before the record. The runner deletes a get's out_file when the get
+        starts, so the next get of the same URI and host could delete the
+        file before detect_get_success checked it, and a get that succeeded
+        was recorded as failed.
+        """
         try:
             op.on_outcome(outcome)
         except Exception as exc:
-            info(f"[native_runner] recording {op.op_id} failed: {exc}\n")
+            info(f"[native_runner] recording {op.op_id} failed: {exc!r}\n")
         finally:
             with self._cond:
-                self._ledger.outstanding -= 1
-                self._cond.notify_all()
+                try:
+                    if sent:
+                        self._release_locked(op)
+                finally:
+                    self._ledger.outstanding -= 1
+                    self._cond.notify_all()
 
     def _expire_overdue(self) -> None:
         """Fail every in-flight op still silent past deadline_ms + grace.
@@ -606,15 +623,14 @@ class NativeRunnerClient:
                 for op_id, entry in self._ledger.in_flight.items()
                 if now > entry.sent_at + entry.op.deadline_s + self._result_grace_s
             ]
-            expired = [self._release_locked(op_id) for op_id in overdue]
+            expired = [self._ledger.in_flight.pop(op_id) for op_id in overdue]
         for entry in expired:
-            assert entry is not None
             reason = (
                 f"no result line within deadline_ms={entry.op.request['deadline_ms']}"
                 f" + {self._result_grace_s:g}s"
             )
             info(f"[native_runner] {entry.op.op_id} lost: {reason}\n")
-            self._finish(entry.op, lost_outcome(reason))
+            self._finish(entry.op, lost_outcome(reason), sent=True)
 
     def _on_exit(self, reason: str) -> None:
         """Settle every op the runner still owed once its stdout is done.
@@ -629,19 +645,19 @@ class NativeRunnerClient:
             in_flight = [entry.op for entry in self._ledger.in_flight.values()]
             queued = [op for q in self._ledger.queued.values() for op in q]
             self._ledger.in_flight.clear()
-            self._ledger.in_flight_per_host.clear()
             self._ledger.queued.clear()
-            self._ledger.busy.clear()
         if cancelled:
             outcome = cancelled_outcome("wait_all deadline or stop before a result")
-            pending = in_flight
+            pending = [(op, True) for op in in_flight]
         else:
             outcome = lost_outcome(reason)
-            pending = in_flight + queued
+            pending = [(op, True) for op in in_flight] + [(op, False) for op in queued]
             if pending:
                 info(f"[native_runner] {reason}; failing {len(pending)} pending ops\n")
-        for op in pending:
-            self._finish(op, outcome)
+        # Slots and keys are freed per op in _finish; with the state no longer
+        # RUNNING, freeing them sends nothing.
+        for op, sent in pending:
+            self._finish(op, outcome, sent=sent)
         # Unblock a writer still waiting for lines after an unexpected exit.
         self._enqueue_line(None)
 
