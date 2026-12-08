@@ -102,6 +102,13 @@ def parse_args() -> argparse.Namespace:
         help="remove smoke artifact directories after a fully successful run",
     )
     parser.add_argument(
+        "--ceforeemu-net",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="run every smoke case on this ceforeemu-net binary instead of Mininet",
+    )
+    parser.add_argument(
         "--tmpdir",
         type=Path,
         default=None,
@@ -188,6 +195,24 @@ def require_smoke_prereqs(repo_root: Path) -> None:
     )
     if sudo_check.returncode != 0:
         raise RuntimeError("Smoke phase requires passwordless sudo (`sudo -n`).")
+
+
+def net_down(repo_root: Path, ceforeemu_net: Path) -> None:
+    """Best-effort `ceforeemu-net down` after a smoke case.
+
+    The scenario's own teardown already runs it; this covers a case that
+    `timeout` killed before teardown, so the next case's `up` starts clean.
+    """
+    print(f"$ sudo -n {ceforeemu_net} down")
+    result = subprocess.run(
+        ["sudo", "-n", str(ceforeemu_net), "down"],
+        cwd=repo_root,
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        print(f"[WARN] best-effort ceforeemu-net down failed with exit code {result.returncode}")
 
 
 def mn_cleanup(repo_root: Path) -> None:
@@ -966,10 +991,19 @@ def run_single_smoke(
     base_output_dir: Path,
     timeout_seconds: int,
     tmp_dir: Path,
+    ceforeemu_net: Path | None = None,
 ) -> Path:
-    """Run one smoke case (disaster or connect) and validate its output."""
+    """Run one smoke case (disaster or connect) and validate its output.
+
+    With ``ceforeemu_net`` the case runs on that network backend, through
+    the same ``--ceforeemu-net`` flag a user passes; validation is unchanged,
+    because the backend must not change what a run records.
+    """
     case_output_dir = base_output_dir / case.name
     case_output_dir.mkdir(parents=True, exist_ok=True)
+    backend_args = (
+        ["--ceforeemu-net", str(ceforeemu_net)] if ceforeemu_net is not None else []
+    )
 
     try:
         if case.kind == "connect":
@@ -993,6 +1027,7 @@ def run_single_smoke(
                 "--no-script-log",
                 "--output-dir",
                 str(case_output_dir),
+                *backend_args,
             ]
             run_command(cmd, repo_root)
             validate_connect(case_output_dir)
@@ -1019,6 +1054,7 @@ def run_single_smoke(
             "--results-json",
             "results.json",
             "--no-cli",
+            *backend_args,
         ]
         run_command(cmd, repo_root)
 
@@ -1053,6 +1089,8 @@ def run_single_smoke(
         print(f"[OK] {case.name}: {results_path}")
         return case_output_dir
     finally:
+        if ceforeemu_net is not None:
+            net_down(repo_root, ceforeemu_net)
         mn_cleanup(repo_root)
 
 
@@ -1063,6 +1101,7 @@ def run_smoke_phase(
     output_base: Path,
     timeout_seconds: int,
     tmp_dir: Path,
+    ceforeemu_net: Path | None = None,
 ) -> list[Path]:
     """Run all selected smoke configs."""
     require_smoke_prereqs(repo_root)
@@ -1079,6 +1118,7 @@ def run_smoke_phase(
                 base_output_dir=output_base,
                 timeout_seconds=timeout_seconds,
                 tmp_dir=tmp_dir,
+                ceforeemu_net=ceforeemu_net,
             )
         )
     return outputs
@@ -1120,6 +1160,7 @@ def main() -> int:
             output_base=output_base,
             timeout_seconds=args.timeout_seconds,
             tmp_dir=tmp_dir,
+            ceforeemu_net=args.ceforeemu_net.resolve() if args.ceforeemu_net else None,
         )
         print("[OK] smoke phase passed")
 
