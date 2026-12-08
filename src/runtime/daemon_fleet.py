@@ -3,8 +3,12 @@
 Owns the csmgrd -> cefnetd startup order, the readiness policy
 (warn vs raise), stop-failure aggregation, and started-daemon tracking,
 so scenarios do not replicate the daemon loops.
+
+cefnetd is launched on every host first and then awaited on all hosts
+together, so setup pays one cefnetd startup rather than one per host.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from mininet.log import info
@@ -15,6 +19,7 @@ from .cefore import (
     stop_cefnetd,
     stop_csmgrd,
     wait_for_cefnetd,
+    wait_for_csmgrd,
 )
 from .command_runner import MininetCommandRunner
 
@@ -87,13 +92,36 @@ class DaemonFleet:
         self.started_csmgrd = set()
 
     def start_all(self):
-        """Start csmgrd on cache nodes, then cefnetd on every host."""
+        """Start csmgrd host by host, then launch cefnetd on every host.
+
+        cefnetd connects to its host's csmgrd while it starts up and drops
+        to no-cache mode when csmgrd is not listening, so every csmgrd must
+        answer before any cefnetd launches. cefnetd itself is only launched
+        here; :meth:`wait_ready` waits for all of them at once.
+
+        csmgrd stays one host at a time, each awaited before the next starts:
+        Cefore 0.12's csmgrd hands status (and other TCP) requests to worker
+        threads through two fixed, machine-wide sockets
+        (``/tmp/csmgr_status_process_thread``, ``/tmp/csmgr_other_process_thread``),
+        and each csmgrd that starts rebinds them. Started together, the
+        csmgrds race for those paths and a host's csmgrstatus can be answered
+        by another host's csmgrd or not at all (2026-12-08: 4 of 6 csmgrds
+        never answered in a 12-host run). Started in order, each readiness
+        probe runs while its own csmgrd owns the paths, and the last-started
+        csmgrd ends up owning them, exactly as before. csmgrd answers ~10 ms
+        after launch, so this costs little.
+
+        2026-12-08 setup-time fix: cefnetd used to be started host by host
+        with a fixed 1 s sleep after each (~1 s per host); see wait_ready.
+        """
         for name in sorted(self.csmgrd_nodes, key=_host_idx):
-            start_csmgrd(
-                self._net, _host_idx(name), log_dir=self._log_dir,
-                runner=self._runner,
-            )
+            idx = _host_idx(name)
+            start_csmgrd(self._net, idx, log_dir=self._log_dir, runner=self._runner)
             self.started_csmgrd.add(name)
+            # A csmgrd that does not answer keeps the old policy: the host and
+            # its log path are logged and the run continues (that cefnetd
+            # then runs without a cache, which its own log records).
+            wait_for_csmgrd(self._net, idx, runner=self._runner)
         for name in self.node_names:
             start_cefnetd(
                 self._net, _host_idx(name), log_dir=self._log_dir,
@@ -101,22 +129,30 @@ class DaemonFleet:
             )
 
     def wait_ready(self):
-        """Wait for cefnetd on every host; apply the readiness policy.
+        """Wait for cefnetd on every host at once; apply the readiness policy.
+
+        Each host gets the full ``cefnetd_timeout``, measured from the same
+        moment, so the whole wait is bounded by one timeout, not one per host.
 
         Returns:
             Node names that did not become ready. With the "raise" policy a
             RuntimeError is raised instead when any host is not ready.
         """
-        not_ready = []
-        for name in self.node_names:
-            ready = wait_for_cefnetd(
-                self._net, _host_idx(name), timeout=self._cefnetd_timeout,
-                runner=self._runner,
+        # One thread per host: each wait mostly blocks in a cefstatus
+        # process, not in Python. Results keep node_names order.
+        with ThreadPoolExecutor(max_workers=max(1, len(self.node_names))) as pool:
+            ready = list(
+                pool.map(
+                    lambda name: wait_for_cefnetd(
+                        self._net, _host_idx(name), timeout=self._cefnetd_timeout,
+                        runner=self._runner,
+                    ),
+                    self.node_names,
+                )
             )
-            if ready:
-                continue
-            not_ready.append(name)
-            if self._readiness_policy == "warn":
+        not_ready = [name for name, ok in zip(self.node_names, ready) if not ok]
+        if self._readiness_policy == "warn":
+            for name in not_ready:
                 info(f"WARNING: {name} cefnetd not ready\n")
         if not_ready and self._readiness_policy == "raise":
             hosts = ", ".join(not_ready)

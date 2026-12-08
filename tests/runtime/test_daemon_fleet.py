@@ -1,5 +1,7 @@
 """Behavior tests for the DaemonFleet lifecycle seam."""
 
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,6 +10,17 @@ import pytest
 import src.runtime.cefore as cefore_mod
 from src.runtime.command_runner import CommandResult, FakeCommandRunner
 from src.runtime.daemon_fleet import DaemonFleet, build_fleet
+
+
+# What a cefnetd that answered the status request prints (abridged).
+STATUS_REPORT = "CCNx Version     : 1\nPort             : 9695\n"
+
+
+def _ready_fake():
+    """FakeCommandRunner whose cefstatus answers like a running cefnetd."""
+    fake = FakeCommandRunner()
+    fake.on_run = _not_ready_on()
+    return fake
 
 
 def _fleet(fake, **kwargs):
@@ -55,21 +68,44 @@ class TestStartAll:
 
 
 def _not_ready_on(*nodes):
-    """on_run hook: cefstatus fails on the given nodes (cefnetd not ready)."""
+    """on_run hook: cefstatus fails on the given nodes, answers elsewhere."""
 
     def hook(node, argv):
-        if argv[0] == "cefstatus" and node in nodes:
+        if argv[0] != "cefstatus":
+            return None
+        if node in nodes:
             return CommandResult(returncode=1)
-        return None
+        return CommandResult(returncode=0, stdout=STATUS_REPORT)
 
     return hook
 
 
 class TestWaitReady:
     def test_all_ready_returns_empty_list(self):
-        fake = FakeCommandRunner()
-        fleet = _fleet(fake)
+        fleet = _fleet(_ready_fake())
         assert fleet.wait_ready() == []
+
+    def test_hosts_are_awaited_concurrently(self):
+        # Every host's cefstatus blocks until all three are in flight: a
+        # host-by-host wait would never get past h0 and time out instead.
+        barrier = threading.Barrier(3, timeout=5)
+        fake = FakeCommandRunner()
+
+        def hook(node, argv):
+            barrier.wait()
+            return CommandResult(returncode=0, stdout=STATUS_REPORT)
+
+        fake.on_run = hook
+        assert _fleet(fake).wait_ready() == []
+
+    def test_whole_wait_is_bounded_by_one_timeout(self):
+        # Three hosts that never answer must cost one timeout, not three.
+        fake = FakeCommandRunner()
+        fake.on_run = _not_ready_on("h0", "h1", "h2")
+        fleet = _fleet(fake, cefnetd_timeout=0.3)
+        started = time.monotonic()
+        assert fleet.wait_ready() == ["h0", "h1", "h2"]
+        assert time.monotonic() - started < 0.8
 
     def test_warn_policy_reports_not_ready_hosts_and_continues(self):
         fake = FakeCommandRunner()

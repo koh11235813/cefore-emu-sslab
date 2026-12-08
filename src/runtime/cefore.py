@@ -62,14 +62,40 @@ def cleanup_cefnetd_socket(node_dir, idx):
             info(f"failed to remove stale socket {sock_path}\n")
 
 
-def wait_for_cefnetd(net, idx, timeout=10, interval=0.25, runner=None):
-    """Wait for cefnetd to become ready.
+# cefctrl prints this line only once cefnetd's event loop has answered the
+# status request, so its presence (not cefstatus' exit code) is the proof that
+# cefnetd is serving clients. See wait_for_cefnetd for why the exit code is not.
+CEFSTATUS_READY_MARKER = "CCNx Version"
+
+
+def wait_for_cefnetd(net, idx, timeout=10, interval=0.05, runner=None):
+    """Wait until cefnetd on host ``idx`` answers a status request.
+
+    Readiness signal: a ``cefstatus`` whose stdout carries the status report
+    (``CEFSTATUS_READY_MARKER``). Prototyped against Cefore 0.12.0 (a9564bb):
+
+    - cefnetd binds its AF_UNIX socket ``/tmp/cef_<port>.<idx>`` ~40 ms after
+      launch but enters its event loop ~0.5 s later (it first touches a ~1 GB
+      TX mempool and loads the forwarding plugin, and can still exit, e.g.
+      when ``$USER`` is unset). A bare connect() therefore says "ready" half a
+      second early, and cefroute's 1 s response wait can then expire under
+      load. So a socket probe is not used.
+    - cefctrl exits 0 whenever connect() succeeded, even when cefnetd never
+      answers ("cefnetd does not send response" on stderr), so the exit code
+      alone is the same weak connect check. The report on stdout is not.
+    - While the socket is missing cefstatus fails in a few ms; once connected
+      it blocks until cefnetd answers. So the poll costs about one cefstatus
+      (its fixed 200 ms response wait plus a process spawn) per host, and the
+      fleet runs these polls for all hosts at once.
+
+    Each probe is bounded by the time left before ``timeout``, because
+    cefctrl waits up to 600 s for a reply from a wedged cefnetd.
 
     Args:
         net: Mininet network instance.
         idx: Host index.
         timeout: Maximum wait time in seconds.
-        interval: Check interval in seconds.
+        interval: Pause between probes that failed to connect, in seconds.
         runner: Optional CommandRunner (defaults to a Mininet-backed one).
 
     Returns:
@@ -77,21 +103,30 @@ def wait_for_cefnetd(net, idx, timeout=10, interval=0.25, runner=None):
     """
     node_name = f"h{idx}"
     runner = runner or MininetCommandRunner(net)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         result = runner.run(
-            node_name, ["cefstatus", "-d", f"./{node_name}"], log_path=os.devnull
+            node_name, ["cefstatus", "-d", f"./{node_name}"], timeout=remaining
         )
-        if result.returncode == 0:
+        if result.returncode == 0 and CEFSTATUS_READY_MARKER in result.stdout:
             return True
         time.sleep(interval)
     log_path = _expected_daemon_log_path(idx, has_csmgrd=False)
-    info(f"{node_name} cefnetd not ready; check {log_path}\n")
+    info(f"{node_name} cefnetd not ready after {timeout}s; check {log_path}\n")
     return False
 
 
-def wait_for_csmgrd(net, idx, timeout=10, interval=0.5, runner=None):
+def wait_for_csmgrd(net, idx, timeout=10, interval=0.05, runner=None):
     """Wait for csmgrd to become ready.
+
+    Readiness signal: ``csmgrstatus`` exits 0, which needs a full TCP
+    request/response round trip with csmgrd (it exits non-zero on connect
+    failure or its own 10 s reply timeout). csmgrd answers within ~10 ms of
+    launch, so the poll interval, not csmgrd, bounded this wait at the old
+    0.5 s interval.
 
     Args:
         net: Mininet network instance.
@@ -112,12 +147,18 @@ def wait_for_csmgrd(net, idx, timeout=10, interval=0.5, runner=None):
             return True
         time.sleep(interval)
     log_path = _expected_daemon_log_path(idx, has_csmgrd=True)
-    info(f"{node_name} csmgrd not ready; check {log_path}\n")
+    info(f"{node_name} csmgrd not ready after {timeout}s; check {log_path}\n")
     return False
 
 
 def start_csmgrd(net, idx, log_dir=None, runner=None):
-    """Start cache manager daemon for a host.
+    """Launch the cache manager daemon for a host; do not wait for it.
+
+    ``csmgrdstart`` backgrounds csmgrd and returns at once, so this returns
+    before csmgrd listens. Callers wait with :func:`wait_for_csmgrd` before
+    starting another csmgrd (see DaemonFleet.start_all for why csmgrds must
+    not start together) and before that host's cefnetd, which connects to
+    csmgrd during its own startup.
 
     Args:
         net: Mininet network instance.
@@ -137,7 +178,6 @@ def start_csmgrd(net, idx, log_dir=None, runner=None):
         cwd = None
     info(f"{node_name} command: {argv} cwd: {cwd}\n")
     runner.run(node_name, argv, cwd=cwd, log_path=os.devnull)
-    wait_for_csmgrd(net, idx, runner=runner)
 
 
 def stop_csmgrd(net, idx, runner=None):
@@ -156,7 +196,11 @@ def stop_csmgrd(net, idx, runner=None):
 
 
 def start_cefnetd(net, idx, log_dir=None, runner=None):
-    """Start cefnetd forwarding daemon for a host.
+    """Launch the cefnetd forwarding daemon for a host; do not wait for it.
+
+    ``cefnetdstart`` backgrounds cefnetd and returns at once. Clients that
+    connect before cefnetd listens fail, so callers must wait with
+    :func:`wait_for_cefnetd` before running any Cefore client on the host.
 
     Args:
         net: Mininet network instance.
@@ -176,8 +220,11 @@ def start_cefnetd(net, idx, log_dir=None, runner=None):
         argv = ["cefnetdstart", "-d", f"./{node_name}"]
         cwd = None
     info(f"{node_name} command: {argv} cwd: {cwd}\n")
+    # 2026-12-08 setup-time fix: a fixed time.sleep(1) used to follow this
+    # launch, serialising setup at ~1 s per host (12 hosts: 20 s configure()).
+    # Readiness is now wait_for_cefnetd's status round trip, run for every
+    # host at once by DaemonFleet.wait_ready.
     runner.run(node_name, argv, cwd=cwd, log_path=os.devnull)
-    time.sleep(1)
 
 
 def stop_cefnetd(net, idx, runner=None):

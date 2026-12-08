@@ -465,10 +465,10 @@ class TestDaemonRunnerInjection:
     def test_start_csmgrd_runs_through_injected_runner(self):
         fake = FakeCommandRunner()
         cefore_mod.start_csmgrd(None, 1, runner=fake)
-        assert fake.runs[0]["node"] == "h1"
-        assert fake.runs[0]["argv"][0] == "csmgrdstart"
-        # The readiness poll (csmgrstatus) goes through the same runner.
-        assert fake.runs[1]["argv"][0] == "csmgrstatus"
+        # Launch only: DaemonFleet waits for every csmgrd together.
+        assert [(r["node"], r["argv"][0]) for r in fake.runs] == [
+            ("h1", "csmgrdstart")
+        ]
 
     def test_start_cefnetd_runs_through_injected_runner(self):
         fake = FakeCommandRunner()
@@ -486,9 +486,27 @@ class TestDaemonRunnerInjection:
 
     def test_wait_for_cefnetd_polls_through_injected_runner(self):
         fake = FakeCommandRunner()
+        fake.script_run(stdout="CCNx Version     : 1\n")
         assert cefore_mod.wait_for_cefnetd(None, 3, runner=fake) is True
         assert fake.runs[0]["node"] == "h3"
         assert fake.runs[0]["argv"][0] == "cefstatus"
+
+    def test_wait_for_cefnetd_needs_the_status_report_not_just_exit_0(self):
+        # cefctrl exits 0 once connected even when cefnetd never answers; only
+        # the report proves cefnetd's event loop is serving clients.
+        fake = FakeCommandRunner()
+        fake.script_run(returncode=0, stdout="")
+        fake.script_run(returncode=0, stdout="CCNx Version     : 1\n")
+        assert cefore_mod.wait_for_cefnetd(None, 3, runner=fake) is True
+        assert len(fake.runs) == 2
+
+    def test_wait_for_cefnetd_gives_up_at_timeout(self):
+        fake = FakeCommandRunner()
+        fake.on_run = lambda node, argv: CommandResult(returncode=1)
+        assert (
+            cefore_mod.wait_for_cefnetd(None, 3, timeout=0.1, runner=fake)
+            is False
+        )
 
     def test_wait_for_csmgrd_polls_through_injected_runner(self):
         fake = FakeCommandRunner()
