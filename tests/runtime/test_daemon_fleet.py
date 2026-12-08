@@ -17,7 +17,7 @@ STATUS_REPORT = "CCNx Version     : 1\nPort             : 9695\n"
 
 
 def _ready_fake():
-    """FakeCommandRunner whose cefstatus answers like a running cefnetd."""
+    """FakeCommandRunner whose status probe answers like a running cefnetd."""
     fake = FakeCommandRunner()
     fake.on_run = _not_ready_on()
     return fake
@@ -59,19 +59,37 @@ class TestStartAll:
         commands = [(run["node"], run["argv"][0]) for run in fake.runs]
         assert commands == [
             ("h1", "csmgrdstart"),
-            ("h1", "csmgrstatus"),  # readiness poll inside start_csmgrd
+            ("h1", "csmgrstatus"),  # wait_for_csmgrd before any cefnetd starts
             ("h0", "cefnetdstart"),
             ("h1", "cefnetdstart"),
             ("h2", "cefnetdstart"),
         ]
         assert fleet.started_csmgrd == {"h1"}
 
+    def test_each_csmgrd_answers_before_the_next_starts(self):
+        # Cefore 0.12 csmgrds rebind shared /tmp worker sockets, so a second
+        # csmgrd must not start before the first has answered csmgrstatus.
+        fake = FakeCommandRunner()
+        fleet = _fleet(fake, csmgrd_nodes={"h2", "h0"})
+        fleet.start_all()
+        commands = [(run["node"], run["argv"][0]) for run in fake.runs]
+        assert commands == [
+            ("h0", "csmgrdstart"),
+            ("h0", "csmgrstatus"),
+            ("h2", "csmgrdstart"),
+            ("h2", "csmgrstatus"),
+            ("h0", "cefnetdstart"),
+            ("h1", "cefnetdstart"),
+            ("h2", "cefnetdstart"),
+        ]
+        assert fleet.started_csmgrd == {"h0", "h2"}
+
 
 def _not_ready_on(*nodes):
-    """on_run hook: cefstatus fails on the given nodes, answers elsewhere."""
+    """on_run hook: the status probe fails on the given nodes, answers elsewhere."""
 
     def hook(node, argv):
-        if argv[0] != "cefstatus":
+        if argv[:2] != ["cefctrl", "status"]:
             return None
         if node in nodes:
             return CommandResult(returncode=1)
@@ -80,13 +98,43 @@ def _not_ready_on(*nodes):
     return hook
 
 
+class _CefnetdSim:
+    """Runner whose status probe behaves like cefctrl against a real cefnetd.
+
+    A probe blocks until its host's cefnetd answers (``ready_at`` seconds
+    after construction; None = never), the probe's timeout expires, or the
+    probe is cancelled. A probe with no timeout hangs for 30 s, as cefctrl
+    does for up to 600 s on a cefnetd that never answers.
+    """
+
+    def __init__(self, ready_at, *, interrupt=None):
+        self._t0 = time.monotonic()
+        self._ready_at = ready_at
+        self._interrupt = interrupt
+        self.timeouts = []
+
+    def run(self, node, argv, *, timeout=None, cancel_event=None, **_):
+        self.timeouts.append(timeout)
+        if node == self._interrupt:
+            raise KeyboardInterrupt
+        answer_at = self._ready_at[node]
+        block = 30.0 if timeout is None else timeout
+        if answer_at is not None:
+            block = min(block, max(0.0, answer_at - (time.monotonic() - self._t0)))
+        if (cancel_event or threading.Event()).wait(block):
+            return CommandResult(returncode=None, cancelled=True)
+        if answer_at is not None and time.monotonic() - self._t0 >= answer_at:
+            return CommandResult(returncode=0, stdout=STATUS_REPORT)
+        return CommandResult(returncode=None, timed_out=True)
+
+
 class TestWaitReady:
     def test_all_ready_returns_empty_list(self):
         fleet = _fleet(_ready_fake())
         assert fleet.wait_ready() == []
 
     def test_hosts_are_awaited_concurrently(self):
-        # Every host's cefstatus blocks until all three are in flight: a
+        # Every host's status probe blocks until all three are in flight: a
         # host-by-host wait would never get past h0 and time out instead.
         barrier = threading.Barrier(3, timeout=5)
         fake = FakeCommandRunner()
@@ -98,14 +146,49 @@ class TestWaitReady:
         fake.on_run = hook
         assert _fleet(fake).wait_ready() == []
 
-    def test_whole_wait_is_bounded_by_one_timeout(self):
-        # Three hosts that never answer must cost one timeout, not three.
-        fake = FakeCommandRunner()
-        fake.on_run = _not_ready_on("h0", "h1", "h2")
-        fleet = _fleet(fake, cefnetd_timeout=0.3)
+    def test_host_ready_one_timeout_behind_a_dead_host_is_ready(self):
+        # The old host-by-host wait gave h1 its own timeout after h0's ran
+        # out, so a cefnetd answering at 1.5 timeouts was ready. The
+        # concurrent wait must not be stricter.
+        sim = _CefnetdSim({"h0": None, "h1": 0.3, "h2": 0.0})
+        fleet = _fleet(sim, cefnetd_timeout=0.2)
+        assert fleet.wait_ready() == ["h0"]
+
+    def test_slow_staggered_startup_is_ready_while_hosts_keep_answering(self):
+        # CPU contention: cefnetds answer one after another, the last well
+        # past one timeout, but never more than one timeout apart.
+        sim = _CefnetdSim({"h0": 0.15, "h1": 0.3, "h2": 0.45})
+        fleet = _fleet(sim, cefnetd_timeout=0.2)
+        assert fleet.wait_ready() == []
+
+    def test_wedged_cefnetds_cost_at_most_one_timeout_per_host(self):
+        # The probes block like cefctrl on a cefnetd that never answers, so an
+        # unbounded probe would hang here instead of timing out.
+        sim = _CefnetdSim({"h0": None, "h1": None, "h2": None})
+        fleet = _fleet(sim, cefnetd_timeout=0.1)
         started = time.monotonic()
         assert fleet.wait_ready() == ["h0", "h1", "h2"]
-        assert time.monotonic() - started < 0.8
+        assert time.monotonic() - started < 1.0
+        assert None not in sim.timeouts
+
+    def test_one_dead_host_costs_one_timeout_after_the_last_ready_host(self):
+        # h2's first probe starts while all three hosts are still waiting
+        # (give-up time 0.9 s); it must not keep that bound once h0 and h1
+        # answer at 0.1 s and pull the give-up time in to 0.4 s.
+        sim = _CefnetdSim({"h0": 0.1, "h1": 0.1, "h2": None})
+        fleet = _fleet(sim, cefnetd_timeout=0.3)
+        started = time.monotonic()
+        assert fleet.wait_ready() == ["h2"]
+        assert time.monotonic() - started < 0.6
+
+    def test_interrupt_stops_every_host_wait_promptly(self):
+        # Ctrl-C must not wait out the other hosts' (long) timeouts.
+        sim = _CefnetdSim({"h0": None, "h1": None, "h2": None}, interrupt="h0")
+        fleet = _fleet(sim, cefnetd_timeout=30)
+        started = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            fleet.wait_ready()
+        assert time.monotonic() - started < 2.0
 
     def test_warn_policy_reports_not_ready_hosts_and_continues(self):
         fake = FakeCommandRunner()

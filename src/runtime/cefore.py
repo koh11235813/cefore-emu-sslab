@@ -63,16 +63,31 @@ def cleanup_cefnetd_socket(node_dir, idx):
 
 
 # cefctrl prints this line only once cefnetd's event loop has answered the
-# status request, so its presence (not cefstatus' exit code) is the proof that
+# status request, so its presence (not cefctrl's exit code) is the proof that
 # cefnetd is serving clients. See wait_for_cefnetd for why the exit code is not.
 CEFSTATUS_READY_MARKER = "CCNx Version"
 
+# Longest pause between probes of a host whose cefnetd is not answering yet.
+# Each probe spawns a process in the host, so the pause doubles from
+# ``interval`` up to this cap instead of polling at the initial rate.
+CEFNETD_PROBE_MAX_PAUSE = 0.5
 
-def wait_for_cefnetd(net, idx, timeout=10, interval=0.05, runner=None):
+
+def wait_for_cefnetd(
+    net,
+    idx,
+    timeout=10,
+    interval=0.05,
+    runner=None,
+    *,
+    deadline=None,
+    cancel_event=None,
+):
     """Wait until cefnetd on host ``idx`` answers a status request.
 
-    Readiness signal: a ``cefstatus`` whose stdout carries the status report
-    (``CEFSTATUS_READY_MARKER``). Prototyped against Cefore 0.12.0 (a9564bb):
+    Readiness signal: a ``cefctrl status`` whose stdout carries the status
+    report (``CEFSTATUS_READY_MARKER``). Prototyped against Cefore 0.12.0
+    (a9564bb):
 
     - cefnetd binds its AF_UNIX socket ``/tmp/cef_<port>.<idx>`` ~40 ms after
       launch but enters its event loop ~0.5 s later (it first touches a ~1 GB
@@ -82,41 +97,68 @@ def wait_for_cefnetd(net, idx, timeout=10, interval=0.05, runner=None):
       load. So a socket probe is not used.
     - cefctrl exits 0 whenever connect() succeeded, even when cefnetd closes
       the connection without answering ("cefnetd does not send response" on
-      stderr), so the exit code alone is the same weak connect check. The
-      report on stdout is not.
-    - While the socket is missing cefstatus fails in a few ms; once connected
-      it blocks until cefnetd answers. So the poll costs about one cefstatus
-      (its fixed 200 ms response wait plus a process spawn) per host, and the
-      fleet runs these polls for all hosts at once.
+      stderr), so the exit code is the same weak connect check. The report on
+      stdout is the signal, whatever the exit code: a report that arrived
+      just as the probe was killed at its bound still exits -15.
+    - While the socket is missing cefctrl fails in a few ms; once connected
+      it blocks until cefnetd answers. Failed probes back off (see
+      ``CEFNETD_PROBE_MAX_PAUSE``) because each spawns a process.
 
-    Each probe is bounded by the time left before ``timeout``, because
-    cefctrl waits up to 600 s for a reply from a wedged cefnetd.
+    The probe runs ``cefctrl status`` itself, the command the
+    ``/usr/local/bin/cefstatus`` sh wrapper runs with the same arguments.
+    Each probe is bounded by the time left before the deadline and by
+    ``timeout``, because cefctrl waits up to 600 s for a reply from a wedged
+    cefnetd; the runner kills the probe's whole process group at that bound.
+    The ``timeout`` cap matters when ``deadline`` moves earlier while a probe
+    runs: the probe then overruns the new deadline by at most ``timeout``.
 
     Args:
         net: Mininet network instance.
         idx: Host index.
-        timeout: Maximum wait time in seconds.
-        interval: Pause between probes that failed to connect, in seconds.
+        timeout: Maximum wait time in seconds when ``deadline`` is None, and
+            the longest any single probe may run.
+        interval: First pause after a failed probe, in seconds.
         runner: Optional CommandRunner (defaults to a Mininet-backed one).
+        deadline: Optional callable returning the current give-up time as a
+            ``time.monotonic()`` value. It is re-read before every probe, so
+            a caller waiting on many hosts can move it while this waits.
+        cancel_event: Optional event; once set, the probe in flight is
+            killed and this returns False without logging.
 
     Returns:
-        True if ready, False if timeout.
+        True if ready, False if the deadline passed or the wait was cancelled.
     """
     node_name = f"h{idx}"
     runner = runner or MininetCommandRunner(net)
-    deadline = time.monotonic() + timeout
+    if deadline is None:
+        fixed_deadline = time.monotonic() + timeout
+
+        def deadline():
+            return fixed_deadline
+
+    pause = interval
     while True:
-        remaining = deadline - time.monotonic()
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        remaining = deadline() - time.monotonic()
         if remaining <= 0:
             break
         result = runner.run(
-            node_name, ["cefstatus", "-d", f"./{node_name}"], timeout=remaining
+            node_name,
+            ["cefctrl", "status", "-d", f"./{node_name}"],
+            timeout=min(remaining, timeout),
+            cancel_event=cancel_event,
         )
-        if result.returncode == 0 and CEFSTATUS_READY_MARKER in result.stdout:
+        if CEFSTATUS_READY_MARKER in result.stdout:
             return True
-        time.sleep(interval)
+        if cancel_event is not None:
+            if cancel_event.wait(pause):
+                return False
+        else:
+            time.sleep(pause)
+        pause = min(pause * 2, CEFNETD_PROBE_MAX_PAUSE)
     log_path = _expected_daemon_log_path(idx, has_csmgrd=False)
-    info(f"{node_name} cefnetd not ready after {timeout}s; check {log_path}\n")
+    info(f"{node_name} cefnetd not ready; check {log_path}\n")
     return False
 
 

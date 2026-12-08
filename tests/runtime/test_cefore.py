@@ -1,5 +1,6 @@
 """Unit tests for cefore runtime command construction."""
 
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -15,7 +16,12 @@ from src.runtime.cefore import (
     start_cefsubfile,
     status_output,
 )
-from src.runtime.command_runner import CommandResult, FakeCommandRunner
+from src.runtime.command_runner import (
+    CommandResult,
+    FakeCommandRunner,
+    MininetCommandRunner,
+    NetnsHost,
+)
 
 
 def _argv_str(argv):
@@ -489,7 +495,9 @@ class TestDaemonRunnerInjection:
         fake.script_run(stdout="CCNx Version     : 1\n")
         assert cefore_mod.wait_for_cefnetd(None, 3, runner=fake) is True
         assert fake.runs[0]["node"] == "h3"
-        assert fake.runs[0]["argv"][0] == "cefstatus"
+        # cefctrl itself, not the cefstatus sh wrapper: killing the wrapper
+        # at the probe's deadline left cefctrl holding the output pipe.
+        assert fake.runs[0]["argv"] == ["cefctrl", "status", "-d", "./h3"]
 
     def test_wait_for_cefnetd_needs_the_status_report_not_just_exit_0(self):
         # cefctrl exits 0 once connected even when cefnetd never answers; only
@@ -508,7 +516,67 @@ class TestDaemonRunnerInjection:
             is False
         )
 
+    def test_wait_for_cefnetd_judges_the_report_not_the_exit_code(self):
+        # A report that arrives just as the probe is killed exits -15.
+        fake = FakeCommandRunner()
+        fake.script_run(returncode=-15, stdout="CCNx Version     : 1\n")
+        assert cefore_mod.wait_for_cefnetd(None, 3, runner=fake) is True
+
+    def test_wait_for_cefnetd_backs_off_between_failed_probes(self):
+        # Every probe spawns a process; a host that stays down must not be
+        # probed at the initial rate for the whole timeout.
+        fake = FakeCommandRunner()
+        fake.on_run = lambda node, argv: CommandResult(returncode=1)
+        pauses = []
+        with patch.object(cefore_mod.time, "sleep", side_effect=pauses.append):
+            cefore_mod.wait_for_cefnetd(None, 3, timeout=0.05, runner=fake)
+        assert pauses[0] < max(pauses)
+
     def test_wait_for_csmgrd_polls_through_injected_runner(self):
         fake = FakeCommandRunner()
         assert cefore_mod.wait_for_csmgrd(None, 3, runner=fake) is True
         assert fake.runs[0]["argv"] == ["csmgrstatus"]
+
+
+class _NetnsNet:
+    """Backend stub: every host runs commands behind ``exec_prefix``."""
+
+    def __init__(self, exec_prefix):
+        self._prefix = tuple(exec_prefix)
+
+    def get(self, name):
+        return NetnsHost(name, self._prefix)
+
+
+def _probe_script(tmp_path, body):
+    """A stand-in for the status probe: a sh script that runs ``body``."""
+    script = tmp_path / "probe.sh"
+    script.write_text("#!/bin/sh\n" + body + "\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+class TestWaitForCefnetdRealProcesses:
+    """wait_for_cefnetd through the real runner, with sh stand-ins for cefctrl.
+
+    The stand-ins fork children the way /usr/local/bin/cefstatus (a dash
+    script around ``cefctrl status``) does, so the probe bound has to reach
+    the whole process group, not just the process it started.
+    """
+
+    def test_probe_with_a_hung_child_returns_at_the_deadline(self, tmp_path):
+        net = _NetnsNet([_probe_script(tmp_path, "sleep 30; :")])
+        runner = MininetCommandRunner(net)
+        started = time.monotonic()
+        assert cefore_mod.wait_for_cefnetd(net, 3, timeout=0.5, runner=runner) is False
+        assert time.monotonic() - started < 3
+
+    def test_report_that_arrived_before_the_deadline_counts(self, tmp_path):
+        # The report is on the pipe, but the process lingers past the bound
+        # and is killed: the answer still proves cefnetd is serving.
+        body = 'echo "CCNx Version     : 1"; sleep 30; :'
+        net = _NetnsNet([_probe_script(tmp_path, body)])
+        runner = MininetCommandRunner(net)
+        started = time.monotonic()
+        assert cefore_mod.wait_for_cefnetd(net, 3, timeout=0.5, runner=runner) is True
+        assert time.monotonic() - started < 3

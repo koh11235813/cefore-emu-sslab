@@ -8,6 +8,8 @@ cefnetd is launched on every host first and then awaited on all hosts
 together, so setup pays one cefnetd startup rather than one per host.
 """
 
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -55,6 +57,46 @@ def build_fleet(
     )
 
 
+class _ReadinessClock:
+    """When the concurrent cefnetd wait gives up, shared by every host's wait.
+
+    Rule: the wait gives up once ``per_host_timeout`` x (hosts still waiting)
+    seconds pass with no host becoming ready. The deadline is re-read before
+    each probe, so it moves as hosts answer.
+
+    Why this rule (2026-12-08 review fix): one fixed timeout for every host,
+    all measured from the same moment, was stricter than the old host-by-host
+    wait, which gave each host its own timeout after the previous host's wait
+    ended. Under CPU contention (12 hosts on one core) all 12 cefnetds took
+    up to 29 s and every host was reported not ready at 10 s, where the old
+    wait succeeded. For any times at which hosts would answer, this rule
+    marks ready every host the old wait marked ready: the old wait could
+    only extend past the last host that answered by one timeout per host
+    that never answered, and this rule allows one timeout per host still
+    waiting. A host that never answers costs about one timeout after the
+    others answer (two at most: a probe started under the older, later
+    deadline runs for up to one timeout), and a fleet where none answers
+    costs one timeout per host, the old worst case.
+    """
+
+    def __init__(self, per_host_timeout, waiting):
+        self._per_host_timeout = per_host_timeout
+        self._waiting = waiting
+        self._last_ready = time.monotonic()
+        self._lock = threading.Lock()
+
+    def deadline(self):
+        """The current give-up time, as a ``time.monotonic()`` value."""
+        with self._lock:
+            return self._last_ready + self._per_host_timeout * self._waiting
+
+    def host_ready(self):
+        """Record that one more host answered just now."""
+        with self._lock:
+            self._waiting -= 1
+            self._last_ready = time.monotonic()
+
+
 class DaemonFleet:
     """Start, readiness-check, and stop csmgrd/cefnetd across all hosts.
 
@@ -63,7 +105,8 @@ class DaemonFleet:
         node_names: Node names of every host in the experiment.
         csmgrd_nodes: Node names that run a cache manager (csmgrd).
         log_dir: Directory for daemon log files (None = CWD).
-        cefnetd_timeout: Per-host cefnetd readiness timeout in seconds.
+        cefnetd_timeout: cefnetd readiness timeout per host in seconds; see
+            :class:`_ReadinessClock` for how the concurrent wait spends it.
         readiness_policy: "warn" logs not-ready hosts and continues;
             "raise" raises RuntimeError before FIB programming.
         runner: Optional CommandRunner (defaults to a Mininet-backed one).
@@ -131,25 +174,38 @@ class DaemonFleet:
     def wait_ready(self):
         """Wait for cefnetd on every host at once; apply the readiness policy.
 
-        Each host gets the full ``cefnetd_timeout``, measured from the same
-        moment, so the whole wait is bounded by one timeout, not one per host.
+        The wait ends when every host has answered or when
+        ``cefnetd_timeout`` x (hosts still waiting) seconds pass with no host
+        answering; :class:`_ReadinessClock` explains why that is never
+        stricter than the old host-by-host wait.
 
         Returns:
             Node names that did not become ready. With the "raise" policy a
             RuntimeError is raised instead when any host is not ready.
         """
-        # One thread per host: each wait mostly blocks in a cefstatus
-        # process, not in Python. Results keep node_names order.
-        with ThreadPoolExecutor(max_workers=max(1, len(self.node_names))) as pool:
-            ready = list(
-                pool.map(
-                    lambda name: wait_for_cefnetd(
-                        self._net, _host_idx(name), timeout=self._cefnetd_timeout,
-                        runner=self._runner,
-                    ),
-                    self.node_names,
-                )
+        clock = _ReadinessClock(self._cefnetd_timeout, len(self.node_names))
+        # Set when wait_ready is leaving early (Ctrl-C, a failed probe): each
+        # host's wait kills its probe and returns, so leaving does not first
+        # sit out every other host's remaining timeout.
+        stop = threading.Event()
+
+        def wait_one(name):
+            ready = wait_for_cefnetd(
+                self._net, _host_idx(name), timeout=self._cefnetd_timeout,
+                runner=self._runner, deadline=clock.deadline, cancel_event=stop,
             )
+            if ready:
+                clock.host_ready()
+            return ready
+
+        # One thread per host: each wait mostly blocks in a cefctrl process,
+        # not in Python. Results keep node_names order.
+        pool = ThreadPoolExecutor(max_workers=max(1, len(self.node_names)))
+        try:
+            ready = list(pool.map(wait_one, self.node_names))
+        finally:
+            stop.set()
+            pool.shutdown(wait=True)
         not_ready = [name for name, ok in zip(self.node_names, ready) if not ok]
         if self._readiness_policy == "warn":
             for name in not_ready:
