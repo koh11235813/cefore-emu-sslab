@@ -80,9 +80,10 @@ def wait_for_cefnetd(net, idx, timeout=10, interval=0.05, runner=None):
       when ``$USER`` is unset). A bare connect() therefore says "ready" half a
       second early, and cefroute's 1 s response wait can then expire under
       load. So a socket probe is not used.
-    - cefctrl exits 0 whenever connect() succeeded, even when cefnetd never
-      answers ("cefnetd does not send response" on stderr), so the exit code
-      alone is the same weak connect check. The report on stdout is not.
+    - cefctrl exits 0 whenever connect() succeeded, even when cefnetd closes
+      the connection without answering ("cefnetd does not send response" on
+      stderr), so the exit code alone is the same weak connect check. The
+      report on stdout is not.
     - While the socket is missing cefstatus fails in a few ms; once connected
       it blocks until cefnetd answers. So the poll costs about one cefstatus
       (its fixed 200 ms response wait plus a process spawn) per host, and the
