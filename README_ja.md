@@ -24,6 +24,7 @@
   - [タイムドイベント (YAML)](#タイムドイベント-yaml)
   - [compute_call イベント](#compute_call-イベント)
   - [ceforeemu-connect でのイベント](#ceforeemu-connect-でのイベント)
+  - [ネイティブ get/put ランナー (native_content_runner)](#ネイティブ-getput-ランナー-native_content_runner)
   - [モニタリング](#モニタリング)
   - [キャッシュ設定 (cache_config)](#キャッシュ設定-cache_config)
   - [障害シナリオ (failure_scenarios)](#障害シナリオ-failure_scenarios)
@@ -267,6 +268,22 @@ results.json のレコードは三値の `outcome` と `detail` dict（`http_sta
 ### ceforeemu-connect でのイベント
 
 `ceforeemu-connect` は `put` と `pubsub_pub` イベントのみを、パブリッシャの判定、URI 別 FIB の設定、CLI 開始前の publication の seed に使います。`get`、`pubsub_sub`、`ccninfo` は自動実行せず警告を出します。トップレベルの legacy content key は復活しません。
+
+### ネイティブ get/put ランナー (native_content_runner)
+
+既定ではコンテンツ操作はすべて 1 本のワーカースレッド上で Cefore CLI プロセスとして実行される。Cefore 0.12.0 の `cefgetfile` / `cefputfile` は終了前に 1 秒 sleep するため、近い時刻に予定した `get` / `put` は数秒遅れて始まる。`native_content_runner` に `ceforeemu-runner` バイナリ（ferrocef リポジトリで `cargo build --release -p ceforeemu-runner`）のパスを指定すると、`get` と `put` はその 1 プロセスに送られ、イベント発火時に開始する。
+
+```yaml
+native_content_runner: /path/to/ferrocef/target/release/ceforeemu-runner
+```
+
+CLI フラグは `--native-content-runner PATH`（disaster のみ）。キーを省略するか `null` にすると CLI 経路のまま。
+
+- results.json の行は CLI 経路と同じ形・同じ `out_file` / `log_file` を保つ。ログファイルにはランナーの JSON 結果行が入る。成功した get には `[ceforeemu-runner] Completed to get all the chunks.` の行も書くので、`ceforeemu-log` は `cefgetfile` のログと同じように判定する。`exit_code` は成功 `0`、失敗 `1`、`wait_all` の期限切れや実験停止で取り消された操作は `-15`、ランナーのクラッシュや無応答は `null`。
+- `pubsub_sub` / `pubsub_pub` / `ccninfo` は CLI ワーカーのまま。`valid_algo` / `port_num` / `owner_only` / `sg` を指定した `get` / `put` も、ランナーに相当機能がないため CLI ワーカーで実行する。
+- ホストごとの同時実行は最大 32（cefnetd のアプリ face 上限は 64）。超えた分は投入順に待つ。同じホストで同じ URI を取る get は同じ `out_file` に書くので 1 つずつ実行し、待っている get より後の別の操作が先に始まることがある。
+- 各操作の制限時間は 60 秒。ランナーの stderr は実行ディレクトリの `<phase>_ceforeemu-runner.stderr.log` に出る。
+- ネイティブ put のログにはスループット項目がないため、`ceforeemu-log` はその put を失敗と判定する。
 
 ### モニタリング
 

@@ -482,6 +482,20 @@ OPTION_SPECS = {
         block=("disaster",),
         cli_order=210,
     ),
+    # Opt-in: null keeps every content op on the CLI worker. A path sends
+    # timed get/put events to that ceforeemu-runner binary (ferrocef repo)
+    # instead, so they start on time rather than one by one behind
+    # cefgetfile/cefputfile's 1 s exit sleep.
+    "native_content_runner": OptionSpec(
+        "native_content_runner",
+        "str",
+        nullable=True,
+        flag="--native-content-runner",
+        metavar="PATH",
+        help="run get/put events through this ceforeemu-runner binary (default: CLI tools)",
+        block=("disaster",),
+        cli_order=220,
+    ),
     "script_log": OptionSpec(
         "script_log",
         "str",

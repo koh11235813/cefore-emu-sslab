@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.core.artifacts import content_log_name, safe_uri_label
+from src.core.config.validator import validate_config
 from src.core.flap_state import FlapState
 from src.runtime.command_runner import FakeCommandRunner
 from src.runtime.content_ops import ContentOperationRunner
@@ -395,3 +396,16 @@ def test_idle_close_ends_the_runner_with_eof(tmp_path, runner_bin):
     client.close()
     assert client._proc is not None
     assert client._proc.poll() == 0
+
+
+# ---------------------------------------------------------------------------
+# config
+# ---------------------------------------------------------------------------
+
+
+def test_config_key_must_be_a_string_or_null():
+    assert "native_content_runner must be a string or null" in validate_config(
+        {"native_content_runner": 5}
+    )
+    assert validate_config({"native_content_runner": None}) == []
+    assert validate_config({"native_content_runner": "/opt/ceforeemu-runner"}) == []
