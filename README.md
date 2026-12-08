@@ -299,7 +299,7 @@ ceforeemu_net: /path/to/ferrocef/target/release/ceforeemu-net
 The CLI flag is `--ceforeemu-net PATH` (disaster and `ceforeemu-connect`). Leave the key out or set it to `null` to keep Mininet. An empty string is a config error. A relative path is taken from the directory you start the run in; a bare name is looked up on `PATH` (under `sudo`, that is sudo's `secure_path`), and a name not found there is a config error.
 
 - Addresses, FIB, daemons, events and results are unchanged: host commands run through `ceforeemu-net exec hN --`, which changes only the network namespace, as Mininet's hosts do. results.json and monitor.json keep their shape.
-- `link_down`/`link_up`, `host_down`/`host_up` (and `failure_scenarios`), `bw_set` and `--bw` use `ceforeemu-net link` and `ceforeemu-net bw`.
+- `link_down`/`link_up`, `host_down`/`host_up` (and `failure_scenarios`), `bw_set` and `--bw` use `ceforeemu-net link` and `ceforeemu-net bw`. Their bandwidth must be between 0.001 and 1000 Mbit (`ceforeemu-net bw` refuses the rest), or the run fails with a config error before the network is built.
 - The run directory gets `ceforeemu-net-topo.json`, the topology that was built.
 - Without `--no-cli`, the run ends in `ceforeemu-shell` (looked up beside the `ceforeemu-net` binary) instead of Mininet's CLI. If it is not there, the run skips the shell.
 - Teardown is `ceforeemu-net down`, which also kills any process left in the hosts. It does not run `mn -c`.

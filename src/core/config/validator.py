@@ -1494,6 +1494,9 @@ class _EventCheckContext:
     no_cli: Any
     results_json: Any
     host_apps: Any
+    # Truthy when the run builds its network with ceforeemu-net, whose `bw`
+    # accepts a narrower range than Mininet's TCLink.
+    ceforeemu_net: Any
 
 
 def _validate_required_fields(
@@ -1587,6 +1590,8 @@ def _validate_bw_set_event(
         errors.append(f"{prefix} missing required field 'bandwidth'")
     elif not _is_number(event["bandwidth"]) or event["bandwidth"] < 0:
         errors.append(f"{prefix}.bandwidth must be a non-negative number")
+    elif ctx.ceforeemu_net and not _in_ceforeemu_net_bw_range(event["bandwidth"]):
+        errors.append(f"{prefix}.bandwidth {_CEFOREEMU_NET_BW_RANGE}")
     return errors
 
 
@@ -1942,6 +1947,7 @@ def _validate_events(errors, config):
                 no_cli=config.get("no_cli"),
                 results_json=config.get("results_json"),
                 host_apps=config.get("host_apps"),
+                ceforeemu_net=config.get("ceforeemu_net"),
             )
             for idx, event in enumerate(config["events"]):
                 if not isinstance(event, dict):
@@ -2053,6 +2059,43 @@ def _validate_native_content_runner(errors, config):
         errors.append("native_content_runner must be a non-empty path or null")
 
 
+# `ceforeemu-net bw` refuses rates outside these (ferrocef crates/net tc.rs
+# MIN_MBIT/MAX_MBIT): under 0.001 Mbit tc's HTB rejects the rate with its
+# 15k burst, and 1000 Mbit is the cap Mininet's TCLink also enforces. Mininet
+# instead accepts 0 and warns above 1000, so only ceforeemu_net runs check.
+_CEFOREEMU_NET_MIN_MBIT = 0.001
+_CEFOREEMU_NET_MAX_MBIT = 1000.0
+_CEFOREEMU_NET_BW_RANGE = (
+    f"must be between {_CEFOREEMU_NET_MIN_MBIT:g} and "
+    f"{_CEFOREEMU_NET_MAX_MBIT:g} Mbit with ceforeemu_net"
+)
+
+
+def _in_ceforeemu_net_bw_range(mbit: float) -> bool:
+    return _CEFOREEMU_NET_MIN_MBIT <= mbit <= _CEFOREEMU_NET_MAX_MBIT
+
+
+def _validate_ceforeemu_net_bw_args(errors, bw_args):
+    """Reject `bw` entries ("nodeA,nodeB,mbps") ceforeemu-net would refuse.
+
+    2026-12-08 review fix: these used to fail at `ceforeemu-net bw` during
+    setup, after the network was built. An entry whose shape or number does
+    not parse is left to parse_bw_args, which already reports it.
+    """
+    if not isinstance(bw_args, list):
+        return
+    for entry in bw_args:
+        parts = entry.split(",") if isinstance(entry, str) else []
+        if len(parts) != 3:
+            continue
+        try:
+            mbit = float(parts[2])
+        except ValueError:
+            continue
+        if not _in_ceforeemu_net_bw_range(mbit):
+            errors.append(f"bw {entry}: bandwidth {_CEFOREEMU_NET_BW_RANGE}")
+
+
 def _validate_ceforeemu_net(errors, config):
     """Reject an empty ceforeemu_net path and what that backend cannot build.
 
@@ -2076,6 +2119,9 @@ def _validate_ceforeemu_net(errors, config):
     for key in ("bridges", "ext"):
         if config.get(key):
             errors.append(f"{key} is not supported with ceforeemu_net yet")
+    # bw_set events are checked with the other bw_set rules, through
+    # _EventCheckContext.ceforeemu_net, so their repeat restores are too.
+    _validate_ceforeemu_net_bw_args(errors, config.get("bw"))
 
 
 def validate_config(config: dict[str, Any]) -> list[str]:

@@ -520,3 +520,59 @@ def test_failed_link_command_is_recorded_and_flapping_goes_on(
         False,
         f"ceforeemu-net link failed (rc=1): link: h{first['host']}-{switch} refused",
     )
+
+
+_BW_RANGE = "must be between 0.001 and 1000 Mbit with ceforeemu_net"
+
+
+@pytest.mark.parametrize("mbit", ["0", "0.0005", "1000.5"])
+def test_config_rejects_bw_outside_ceforeemu_net_range(mbit):
+    """`ceforeemu-net bw` refuses these mid-run (tc's HTB floor, TCLink's
+    1000 Mbit cap); the config must fail before any network is built."""
+    from src.core.config.validator import validate_config
+
+    config = {
+        "hosts": 3,
+        "bw": [f"h0,s0,{mbit}"],
+        "events": [
+            {"at": 1, "type": "bw_set", "nodes": [0, 1], "bandwidth": float(mbit)},
+            {"at": 2, "type": "bw_set", "nodes": [0, 1], "bandwidth": 5,
+             "repeat": {"duration": 1, "restore": {"bandwidth": float(mbit)}}},
+        ],
+    }
+    errors = validate_config({**config, "ceforeemu_net": BIN})
+    assert f"bw h0,s0,{mbit}: bandwidth {_BW_RANGE}" in errors
+    assert f"events[0].bandwidth {_BW_RANGE}" in errors
+    assert f"events[1].repeat.restore.bandwidth {_BW_RANGE}" in errors
+    # Mininet runs are unchanged.
+    assert not [e for e in validate_config(config) if _BW_RANGE in e]
+
+
+@pytest.mark.parametrize("mbit", ["0.001", "1000"])
+def test_config_accepts_bw_at_ceforeemu_net_range_ends(mbit):
+    from src.core.config.validator import validate_config
+
+    assert validate_config({
+        "ceforeemu_net": BIN,
+        "hosts": 3,
+        "bw": [f"h0,s0,{mbit}"],
+        "events": [
+            {"at": 1, "type": "bw_set", "nodes": [0, 1], "bandwidth": float(mbit)},
+        ],
+    }) == []
+
+
+def test_bootstrap_rejects_cli_bw_outside_ceforeemu_net_range(tmp_path, capsys):
+    from tests.cli.test_bootstrap import _parse_disaster_args, _run_bootstrap
+
+    args = _parse_disaster_args(
+        tmp_path,
+        "hosts: 3\nswitches: 4\n",
+        ["--no-script-log", "--ceforeemu-net", BIN, "--bw", "h0,s0,2000"],
+    )
+    with pytest.raises(SystemExit):
+        _run_bootstrap(args)
+    assert (
+        f"config error: bw h0,s0,2000: bandwidth {_BW_RANGE}"
+        in capsys.readouterr().err.splitlines()
+    )

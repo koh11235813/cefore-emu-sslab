@@ -299,7 +299,7 @@ ceforeemu_net: /path/to/ferrocef/target/release/ceforeemu-net
 CLI フラグは `--ceforeemu-net PATH`（disaster と `ceforeemu-connect`）。キーを省略するか `null` にすると Mininet のまま。空文字列は設定エラーになる。相対パスは実行を始めたディレクトリから解決する。`/` を含まない名前は `PATH`（`sudo` では sudo の `secure_path`）から探し、見つからなければ設定エラーになる。
 
 - アドレス、FIB、デーモン、イベント、結果は変わらない。ホストのコマンドは `ceforeemu-net exec hN --` 経由で実行し、Mininet のホストと同じくネットワーク名前空間だけを切り替える。results.json と monitor.json の形も同じ。
-- `link_down`/`link_up`、`host_down`/`host_up`（と `failure_scenarios`）、`bw_set`、`--bw` は `ceforeemu-net link` と `ceforeemu-net bw` を使う。
+- `link_down`/`link_up`、`host_down`/`host_up`（と `failure_scenarios`）、`bw_set`、`--bw` は `ceforeemu-net link` と `ceforeemu-net bw` を使う。帯域は 0.001〜1000 Mbit の範囲でなければならず（`ceforeemu-net bw` がそれ以外を拒否する）、範囲外ならネットワークを作る前に設定エラーで止まる。
 - 実行ディレクトリに、作ったトポロジ `ceforeemu-net-topo.json` が残る。
 - `--no-cli` がなければ、最後に Mininet の CLI ではなく `ceforeemu-shell`（`ceforeemu-net` バイナリと同じディレクトリにあるもの）が開く。見つからなければシェルを飛ばす。
 - 後始末は `ceforeemu-net down` で、ホストに残ったプロセスも止める。`mn -c` は実行しない。
