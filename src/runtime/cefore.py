@@ -126,9 +126,10 @@ def wait_for_cefnetd(
 
     The deadline limits starting a probe, not waiting for an answer: a probe
     started before the deadline runs until cefnetd answers or closes the
-    connection, the wait is cancelled, or ``answer_cap`` passes. A probe that
-    cannot connect ends on its own within milliseconds, so only a probe that
-    has connected ever runs past the deadline. 2026-12-08 review fix: each
+    connection, the wait is cancelled, or ``answer_cap`` passes; a probe
+    killed at ``answer_cap`` gives the host up, with no further probe. A
+    probe that cannot connect ends on its own within milliseconds, so only a
+    probe that has connected ever runs past the deadline. 2026-12-08 review fix: each
     probe used to be killed at the deadline, so a cefnetd that bound its
     socket and then stalled (CPU starvation) had to answer inside the window,
     where the old serial wait (an unbounded ``cefstatus``) only needed it to
@@ -153,11 +154,14 @@ def wait_for_cefnetd(
             the probe's whole process group at this bound.
         probe_connected: Optional callable. Called with True once a probe has
             outlived ``CEFNETD_CONNECT_WINDOW`` (it has connected and is
-            waiting for the answer) and with False when that probe ends, so a
-            caller can hold other hosts' deadlines while an answer is pending.
+            waiting for the answer) and with ``(False, capped)`` when that
+            probe ends, ``capped`` True when it was killed at ``answer_cap``,
+            so a caller can hold other hosts' deadlines while an answer is
+            pending.
 
     Returns:
-        True if ready, False if the deadline passed or the wait was cancelled.
+        True if ready, False if the deadline passed, a probe reached
+        ``answer_cap``, or the wait was cancelled.
     """
     node_name = f"h{idx}"
     runner = runner or MininetCommandRunner(net)
@@ -180,6 +184,12 @@ def wait_for_cefnetd(
         )
         if CEFSTATUS_READY_MARKER in result.stdout:
             return True
+        if result.timed_out:
+            # 2026-12-08 review fix: a probe killed at the answer cap means
+            # cefnetd accepted and stayed silent that long, so the host is
+            # given up. Re-probing connected again and held the other hosts'
+            # deadline for another cap, until the fleet's ceiling.
+            break
         if cancel_event is not None:
             if cancel_event.wait(pause):
                 return False
@@ -197,8 +207,9 @@ def _probe_cefnetd(runner, node_name, answer_cap, cancel_event, probe_connected)
     "Connected" is inferred from the probe still running after
     ``CEFNETD_CONNECT_WINDOW``: cefctrl without a connection exits in
     milliseconds, so a probe alive past the window is waiting for cefnetd's
-    answer. ``probe_connected(False)`` always follows a ``True`` call, even
-    when the probe is cancelled or raises, so a caller's hold is released.
+    answer. ``probe_connected(False, capped)`` always follows a ``True``
+    call, even when the probe is cancelled or raises, so a caller's hold is
+    released.
     """
     argv = ["cefctrl", "status", "-d", f"./{node_name}"]
     if probe_connected is None:
@@ -214,17 +225,19 @@ def _probe_cefnetd(runner, node_name, answer_cap, cancel_event, probe_connected)
     timer = threading.Timer(CEFNETD_CONNECT_WINDOW, mark_connected)
     timer.daemon = True
     timer.start()
+    result = None
     try:
-        return runner.run(
+        result = runner.run(
             node_name, argv, timeout=answer_cap, cancel_event=cancel_event
         )
+        return result
     finally:
         # join() after cancel(): a timer already firing finishes its True
         # call before the False below, so the two never arrive out of order.
         timer.cancel()
         timer.join()
         if connected.is_set():
-            probe_connected(False)
+            probe_connected(False, result is not None and result.timed_out)
 
 
 def wait_for_csmgrd(net, idx, timeout=10, interval=0.05, runner=None):

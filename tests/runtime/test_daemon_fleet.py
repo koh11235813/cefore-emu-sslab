@@ -207,16 +207,37 @@ class TestWaitReady:
         assert fleet.wait_ready() == ["h2"]
         assert time.monotonic() - started < 0.9
 
-    def test_wedged_cefnetds_are_given_up_at_the_answer_cap(self, short_connect_window):
-        # The probes block like cefctrl on a cefnetd that accepted and never
-        # answers, so an unbounded probe would hang here (30 s in the sim).
-        sim = _CefnetdSim({"h0": (0.0, None), "h1": (0.0, None), "h2": (0.0, None)})
+    def test_wedged_cefnetd_is_given_up_at_the_answer_cap(self, short_connect_window):
+        # h2's probe blocks like cefctrl on a cefnetd that accepted and never
+        # answers. Killed at the cap, h2 is given up then: no re-probe, and
+        # that ending is not progress that would hold the others again. The
+        # wait used to re-probe until its ceiling, 3 x (0.1 + 0.4) s.
+        sim = _CefnetdSim({"h0": (0.0, 0.0), "h1": (0.0, 0.0), "h2": (0.0, None)})
         fleet = _fleet(sim, cefnetd_timeout=0.1)
         started = time.monotonic()
         with patch("src.runtime.daemon_fleet.CEFNETD_ANSWER_CAP", 0.4):
-            assert fleet.wait_ready() == ["h0", "h1", "h2"]
-        assert 0.4 <= time.monotonic() - started < 2.0
+            assert fleet.wait_ready() == ["h2"]
+        assert 0.4 <= time.monotonic() - started < 0.6
         assert set(sim.timeouts) == {0.4}
+
+    def test_no_wait_runs_past_the_ceiling(self, short_connect_window):
+        # Every cefnetd accepts and closes without answering after 50 ms, so
+        # each probe ends connected but before the cap: progress, which on
+        # its own would keep all three probing forever (the 0.6 s give-up
+        # window outlasts the 0.5 s pause between probes). The ceiling,
+        # 3 x (0.2 + 0.4) s, kills them.
+        fake = FakeCommandRunner()
+
+        def hook(node, argv):
+            time.sleep(0.05)
+            return CommandResult(returncode=0, stdout="")
+
+        fake.on_run = hook
+        fleet = _fleet(fake, cefnetd_timeout=0.2)
+        started = time.monotonic()
+        with patch("src.runtime.daemon_fleet.CEFNETD_ANSWER_CAP", 0.4):
+            assert fleet.wait_ready() == ["h0", "h1", "h2"]
+        assert 1.8 <= time.monotonic() - started < 2.0
 
     def test_interrupt_stops_every_host_wait_promptly(self):
         # Ctrl-C must not wait out the other hosts' (long) timeouts.
