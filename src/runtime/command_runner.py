@@ -222,9 +222,15 @@ def map_bounded(
     pool past the core count buys little and adds load on a host that is
     also running every cefnetd.
 
-    If ``fn`` raises, items not yet started are cancelled, the ones already
-    running finish, and the first exception in item order propagates, as
-    it would from a plain loop.
+    If ``fn`` raises, the first exception in item order propagates, as it
+    would from a plain loop, once the items already running finish. Unlike
+    a plain loop, other items may still start before then: the pool only
+    stops handing out work when the result loop reaches the failed item.
+
+    Ctrl-C does not wait for running items. 2026-12-08: joining them held a
+    KeyboardInterrupt until every running command returned, up to cefctrl's
+    own long timeout for a cefnetd that stopped answering, where the serial
+    loop stopped at once.
     """
     if not items:
         return []
@@ -232,9 +238,15 @@ def map_bounded(
         max_workers = os.cpu_count() or 1
     pool = ThreadPoolExecutor(max_workers=max(1, min(len(items), max_workers)))
     try:
-        return list(pool.map(fn, items))
-    finally:
+        results = list(pool.map(fn, items))
+    except KeyboardInterrupt:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    except BaseException:
         pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
+    return results
 
 
 class _MininetHandle(CommandHandle):

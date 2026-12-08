@@ -52,6 +52,28 @@ def test_map_bounded_of_nothing_is_empty():
     assert map_bounded(lambda item: item, []) == []
 
 
+def test_map_bounded_ctrl_c_does_not_wait_for_running_items():
+    # A real SIGINT, as a terminal sends it: the main thread is blocked
+    # waiting on a result, and only a signal wakes it there.
+    release = threading.Event()
+    threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
+
+    def work(item):
+        release.wait(5)
+        return item
+
+    start = time.monotonic()
+    try:
+        map_bounded(work, [0, 1], max_workers=2)
+    except KeyboardInterrupt:
+        elapsed = time.monotonic() - start
+    else:
+        raise AssertionError("KeyboardInterrupt did not propagate")
+    finally:
+        release.set()
+    assert elapsed < 2
+
+
 # ---------------------------------------------------------------------------
 # FakeCommandRunner
 # ---------------------------------------------------------------------------
