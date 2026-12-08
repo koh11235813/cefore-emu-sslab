@@ -200,12 +200,16 @@ class TestCeforeEmuNet:
             BIN, "link", "h1", "s0", "down", "--experiment", "ceforeemu",
         ]
 
-    def test_set_bw_formats_mbit_without_trailing_zero(self, net, runner):
-        net.set_bw("h1", "s1", 10.0)
+    def test_set_bw_sends_mbit_without_losing_digits(self, net, runner):
+        """2026-12-08 review fix: `:g` kept 6 significant digits, so
+        123.4567891 Mbit was sent as 123.457."""
+        net.set_bw("h1", "s1", 10)
         net.set_bw("h1", "s1", 0.5)
+        net.set_bw("h1", "s1", 123.4567891)
         assert [r["argv"][1:5] for r in runner.runs] == [
-            ["bw", "h1", "s1", "10"],
+            ["bw", "h1", "s1", "10.0"],
             ["bw", "h1", "s1", "0.5"],
+            ["bw", "h1", "s1", "123.4567891"],
         ]
 
     def test_get_returns_netns_host_and_unknown_raises_key_error(self, net):
@@ -256,7 +260,7 @@ class TestCallSitesOnCeforeEmuNet:
     def test_set_link_bandwidth_runs_bw_once(self, net, runner):
         with patch("src.runtime.bandwidth.info"):
             set_link_bandwidth(net, "h0", "s0", 5.0)
-        assert [r["argv"][1:5] for r in runner.runs] == [["bw", "h0", "s0", "5"]]
+        assert [r["argv"][1:5] for r in runner.runs] == [["bw", "h0", "s0", "5.0"]]
 
     def test_cleanup_all_runs_down_and_skips_mn_cleanup(self, net, runner, tmp_path):
         with patch("src.runtime.cleanup.mn_cleanup") as mn_cleanup, patch(

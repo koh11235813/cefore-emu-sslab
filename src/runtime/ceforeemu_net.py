@@ -249,7 +249,12 @@ class CeforeEmuNet:
 
     def set_bw(self, node: str, switch: str, mbit: float) -> None:
         """Limit both ends of every node-switch link to ``mbit`` Mbit/s."""
-        self._run("bw", node, switch, f"{mbit:g}", "--experiment", self.experiment)
+        # 2026-12-08 review fix: `:g` rounded to 6 significant digits.
+        # repr(float) is the shortest text that parses back to the same
+        # float, and Rust's f64 parser reads every form it prints.
+        self._run(
+            "bw", node, switch, repr(float(mbit)), "--experiment", self.experiment
+        )
 
     def switches_of(self, node: str) -> list[str]:
         """The switches ``node`` links to, each once, in port order."""
