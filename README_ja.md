@@ -277,13 +277,14 @@ results.json のレコードは三値の `outcome` と `detail` dict（`http_sta
 native_content_runner: /path/to/ferrocef/target/release/ceforeemu-runner
 ```
 
-CLI フラグは `--native-content-runner PATH`（disaster のみ）。キーを省略するか `null` にすると CLI 経路のまま。
+CLI フラグは `--native-content-runner PATH`（disaster のみ）。キーを省略するか `null` にすると CLI 経路のまま。空文字列は設定エラーになる。
 
 - results.json の行は CLI 経路と同じ形・同じ `out_file` / `log_file` を保つ。ログファイルにはランナーの JSON 結果行が入る。成功した get には `[ceforeemu-runner] Completed to get all the chunks.` の行も書くので、`ceforeemu-log` は `cefgetfile` のログと同じように判定する。`exit_code` は成功 `0`、失敗 `1`、`wait_all` の期限切れや実験停止で取り消された操作は `-15`、ランナーのクラッシュや無応答は `null`。
-- `pubsub_sub` / `pubsub_pub` / `ccninfo` は CLI ワーカーのまま。`valid_algo` / `port_num` / `owner_only` / `sg` を指定した `get` / `put` も、ランナーに相当機能がないため CLI ワーカーで実行する。
+- `pubsub_sub` / `pubsub_pub` / `ccninfo` は CLI ワーカーのまま。`valid_algo` / `port_num` / `owner_only` / `sg` を指定した `get` / `put` も、ランナーに相当機能がないため CLI ワーカーで実行する。`expiry` / `cache_time` に小数部がある `put`（`10.5` など）も、ランナーが整数秒しか受け付けないため CLI ワーカーで実行する。`3000.0` のような整数値の浮動小数点数はランナーに送る。
 - ホストごとの同時実行は最大 32（cefnetd のアプリ face 上限は 64）。超えた分は投入順に待つ。同じホストで同じ URI を取る get は同じ `out_file` に書くので 1 つずつ実行し、待っている get より後の別の操作が先に始まることがある。
+- 操作どうしは互いを待たない。CLI ワーカーでは `put` の後に予定した `get` はその put の終了後に始まる。ランナーでは両方ともイベント発火時に始まるので、同じ URI の先行 `put` の公開が終わる前に `get` が動くことがあり、結果はイベント順ではなく完了順に届く。
 - 各操作の制限時間は 60 秒。ランナーの stderr は実行ディレクトリの `<phase>_ceforeemu-runner.stderr.log` に出る。
-- ネイティブ put のログにはスループット項目がないため、`ceforeemu-log` はその put を失敗と判定する。
+- ネイティブ put のログにはスループット項目がないため、`ceforeemu-log` はその put を失敗と判定する。ネイティブ get についても、ランナーのログ行には `cefgetfile` の統計がないため、スループット・グッドプット・ジッタは表示されない。get の成否の判定は正しく行われる。
 
 ### モニタリング
 
