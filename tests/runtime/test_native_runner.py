@@ -231,6 +231,43 @@ def test_put_without_options_publishes_like_the_cli_path(
     )
 
 
+def test_integral_float_lifetimes_go_to_the_runner_as_integers(
+    tmp_path, runner_bin, requests_file
+):
+    # YAML 3000.0 passes the validator; the runner's i64 fields reject a
+    # JSON float, so the client must send 3000.
+    runner, sink = _content_runner(tmp_path, runner_bin)
+    runner.start()
+    runner.submit("put", {"host": 0, "uri": URI, "expiry": 3000.0, "cache_time": 60.0})
+    assert runner.wait_all(timeout=10) is True
+    runner.stop()
+    (request,) = _requests(requests_file)
+    assert (request["expiry"], request["cache_time"]) == (3000, 60)
+    assert all(type(request[k]) is int for k in ("expiry", "cache_time"))
+    (put,) = sink.of_type("put")
+    assert (put["success"], put["exit_code"]) == (True, 0)
+
+
+def test_fractional_lifetime_falls_back_to_the_cli_path(
+    tmp_path, runner_bin, requests_file
+):
+    # The runner takes whole seconds only; rounding 10.5 would change what
+    # the event asks for, so the put keeps its CLI meaning instead.
+    fake = FakeCommandRunner()
+    runner, sink = _content_runner(tmp_path, runner_bin, fake=fake)
+    runner.start()
+    runner.submit("put", {"host": 0, "uri": URI, "expiry": 10.5})
+    runner.submit("put", {"host": 1, "uri": URI, "cache_time": 1.5})
+    assert runner.wait_all(timeout=10) is True
+    runner.stop()
+    assert not requests_file.exists()
+    assert [
+        (run["argv"][0], _cli_flag(run["argv"], "-e"), _cli_flag(run["argv"], "-t"))
+        for run in fake.runs
+    ] == [("cefputfile", "10.5", "3000"), ("cefputfile", "3000", "1.5")]
+    assert len(sink.of_type("put")) == 2
+
+
 # ---------------------------------------------------------------------------
 # routing between the native and CLI paths
 # ---------------------------------------------------------------------------

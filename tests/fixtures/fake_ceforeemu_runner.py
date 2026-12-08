@@ -11,6 +11,10 @@ FAKE_RUNNER_JOURNAL  file that gets one "recv <id> <node>" / "done <id> <node>"
 FAKE_RUNNER_CRASH_AFTER  crash mode: exit 3 after reading this many requests
 FAKE_RUNNER_REQUESTS file that gets every request line verbatim, as received
 
+Like the real runner (PutWire/GetWire's i64 fields), a request whose
+chunk/pipeline/block_size/expiry/cache_time is not a JSON integer fails with
+the runner's "bad request" error instead of running.
+
 Like the real runner, stdin EOF waits for in-flight ops, then exits 0.
 """
 
@@ -26,6 +30,10 @@ JOURNAL = os.environ.get("FAKE_RUNNER_JOURNAL")
 CRASH_AFTER = int(os.environ.get("FAKE_RUNNER_CRASH_AFTER", "1"))
 REQUESTS = os.environ.get("FAKE_RUNNER_REQUESTS")
 
+# The wire fields ceforeemu-runner deserializes as i64; serde rejects a JSON
+# float there even when it is integral (3000.0).
+INTEGER_FIELDS = ("chunk", "pipeline", "block_size", "expiry", "cache_time")
+
 _lock = threading.Lock()
 
 
@@ -40,6 +48,16 @@ def _emit(line):
     sys.stdout.flush()
 
 
+def _wire_error(request):
+    for key in INTEGER_FIELDS:
+        value = request.get(key)
+        if isinstance(value, float):
+            return (
+                f"bad request: invalid type: floating point `{value}`, expected i64"
+            )
+    return None
+
+
 def _finish(request, received_at_ms):
     time.sleep(DELAY_S)
     with _lock:
@@ -47,7 +65,8 @@ def _finish(request, received_at_ms):
         if MODE == "garbage":
             _emit("this is not json")
             return
-        ok = MODE == "ok"
+        wire_error = _wire_error(request)
+        ok = MODE == "ok" and wire_error is None
         if ok and request["op"] == "get":
             with open(request["out_file"], "w", encoding="utf-8") as fh:
                 fh.write("payload")
@@ -65,7 +84,7 @@ def _finish(request, received_at_ms):
                     "finished_at_ms": now_ms,
                     "chunks": 1 if ok else 0,
                     "bytes": 7 if ok else 0,
-                    "error": None if ok else "fake failure",
+                    "error": None if ok else wire_error or "fake failure",
                 }
             )
         )

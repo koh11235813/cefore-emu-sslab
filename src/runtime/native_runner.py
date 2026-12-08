@@ -53,6 +53,12 @@ _CLI_ONLY_OPTIONS = {
     "put": ("valid_algo", "port_num"),
 }
 
+# Request fields the runner deserializes as i64 (ferrocef PutWire/GetWire).
+# serde rejects any JSON float there, even an integral one, and json.dumps
+# writes Python's 3000.0 as a float; YAML gives 3000.0 for "3000.0", and the
+# validator accepts any number >= 1 for put's expiry/cache_time.
+_INTEGER_FIELDS = ("chunk", "pipeline", "block_size", "expiry", "cache_time")
+
 # cefnetd 0.12.0 accepts at most 64 app faces per host; about 200 concurrent
 # gets to one host measured ~95 "Connection reset" (2026-12-08). 32 keeps a
 # wide margin for the faces the CLI path still opens on the same host
@@ -117,13 +123,38 @@ class NativeOp:
         return self.request["deadline_ms"] / 1000.0
 
 
+def _is_fractional(value: Any) -> bool:
+    """True for a float that no whole number equals (10.5, not 3000.0)."""
+    return isinstance(value, float) and not value.is_integer()
+
+
 def cli_only_options(op_type: str, event: dict) -> list[str]:
-    """Return the event's options that only the CLI path can honor."""
-    return [
+    """Return the event's options that only the CLI path can honor.
+
+    These are flags the runner lacks, plus a fractional value in a field the
+    runner takes as a whole number. 2026-12-08 review fix: ``expiry: 10.5``
+    passes validation and the CLI path hands "10.5" to cefputfile, but the
+    runner refused every such put. Rounding it here would change what the
+    event asks for, so the event runs on the CLI path, like valid_algo.
+    """
+    flags = [
         key
         for key in _CLI_ONLY_OPTIONS.get(op_type, ())
         if event.get(key) not in (None, False)
     ]
+    fractional = [key for key in _INTEGER_FIELDS if _is_fractional(event.get(key))]
+    return flags + fractional
+
+
+def _wire_value(key: str, value: Any) -> Any:
+    """Send an integral float (3000.0) in an i64 field as the integer it is.
+
+    A fractional one never gets here: cli_only_options keeps that event on
+    the CLI path.
+    """
+    if key in _INTEGER_FIELDS and isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
 
 
 def build_request(
@@ -168,7 +199,13 @@ def build_request(
         }
     else:
         raise ValueError(f"ceforeemu-runner does not run {op_type!r} ops")
-    request.update({key: value for key, value in optional.items() if value is not None})
+    request.update(
+        {
+            key: _wire_value(key, value)
+            for key, value in optional.items()
+            if value is not None
+        }
+    )
     return request
 
 
