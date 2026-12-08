@@ -424,6 +424,30 @@ def _same_file_op(outcomes, op_id, tmp_path, *, on_send=None, on_outcome=None):
     )
 
 
+def test_a_raising_on_send_still_records_every_op_once(tmp_path, runner_bin):
+    # o2 and o3 wait behind o1 for the shared out_file, so o2 is sent while
+    # o1 is being settled. o2's on_send fault must not cost o1 its record,
+    # drop o3, or leave wait() blocked; the request is already on its way,
+    # so o2 still runs and is recorded from its result.
+    outcomes = _Outcomes()
+    client = NativeRunnerClient(runner_bin, stderr_path=str(tmp_path / "stderr.log"))
+    client.start()
+
+    def boom():
+        raise RuntimeError("on_send failed")
+
+    client.submit(_same_file_op(outcomes, "o1", tmp_path))
+    client.submit(_same_file_op(outcomes, "o2", tmp_path, on_send=boom))
+    client.submit(_same_file_op(outcomes, "o3", tmp_path))
+    assert client.wait(time.monotonic() + 10) is True
+    client.close()
+    assert sorted((op_id, o.ok) for op_id, o in outcomes.items) == [
+        ("o1", True),
+        ("o2", True),
+        ("o3", True),
+    ]
+
+
 def test_a_raising_record_still_frees_the_out_file(tmp_path, runner_bin):
     # A record that fails still settles its op: the next get of the same
     # out_file runs and wait() returns.

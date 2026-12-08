@@ -445,16 +445,20 @@ class NativeRunnerClient:
         if not waiting or self._state is not _State.RUNNING:
             return
         held: deque[NativeOp] = deque()
-        while waiting:
-            if self._ledger.in_flight_per_host.get(host, 0) >= self._max_per_host:
-                break
-            op = waiting.popleft()
-            if op.exclusive is not None and op.exclusive in self._ledger.busy:
-                held.append(op)
-                continue
-            self._send_locked(op)
-        held.extend(waiting)
-        self._ledger.queued[host] = held
+        try:
+            while waiting:
+                if self._ledger.in_flight_per_host.get(host, 0) >= self._max_per_host:
+                    break
+                op = waiting.popleft()
+                if op.exclusive is not None and op.exclusive in self._ledger.busy:
+                    held.append(op)
+                    continue
+                self._send_locked(op)
+        finally:
+            # Ops set aside or not reached go back in order even if a send
+            # raised; an op lost here would keep wait() blocked forever.
+            held.extend(waiting)
+            self._ledger.queued[host] = held
 
     def _send_locked(self, op: NativeOp) -> None:
         """Mark the op in flight and hand its line to the writer (lock held)."""
@@ -468,7 +472,16 @@ class NativeRunnerClient:
         line = json.dumps(op.request, separators=(",", ":")) + "\n"
         self._enqueue_line(line.encode())
         if op.on_send is not None:
-            op.on_send()
+            # 2026-12-08 review fix: an on_send fault used to escape through
+            # _pump_locked into the reader thread, after the op being settled
+            # had left in_flight but before it was recorded, so that op was
+            # never recorded and wait() blocked forever. The request is
+            # already queued for the runner, so the op runs and its result
+            # records it; only the hook's own effect is lost.
+            try:
+                op.on_send()
+            except Exception as exc:
+                info(f"[native_runner] on_send for {op.op_id} failed: {exc!r}\n")
 
     def _enqueue_line(self, line: bytes | None) -> None:
         """Queue a line (None = close stdin) for the writer thread."""
