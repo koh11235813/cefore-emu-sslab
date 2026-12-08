@@ -124,6 +124,7 @@ class NativeOp:
 
     @property
     def deadline_s(self) -> float:
+        """The runner's per-op budget in seconds, for the lost-op watchdog."""
         return self.request["deadline_ms"] / 1000.0
 
 
@@ -220,12 +221,22 @@ def outcome_from_result(result: dict[str, Any], line: str) -> NativeOutcome:
 
 
 def cancelled_outcome(reason: str) -> NativeOutcome:
+    """Outcome of an in-flight op that cancel() cut short.
+
+    exit_code is -SIGTERM because that is what a CLI op killed by
+    cancel_event reports, so both paths' records read the same.
+    """
     return NativeOutcome(
         ok=False, exit_code=-signal.SIGTERM, detail=f"{LOG_PREFIX} cancelled: {reason}"
     )
 
 
 def lost_outcome(reason: str) -> NativeOutcome:
+    """Outcome of an op whose result never came and that nobody cancelled.
+
+    exit_code is None: no process exit status exists to report (runner
+    crash, lost line, unreadable output), and None never counts as success.
+    """
     return NativeOutcome(
         ok=False, exit_code=None, detail=f"{LOG_PREFIX} no result: {reason}"
     )
@@ -249,6 +260,8 @@ def op_log_text(op_type: str, outcome: NativeOutcome) -> str:
 
 
 class _State(enum.Enum):
+    """Lifecycle of the runner process as the client sees it."""
+
     NEW = "new"
     RUNNING = "running"
     # cancel() sent SIGTERM; in-flight ops end as cancelled, new ones drop.
@@ -259,6 +272,8 @@ class _State(enum.Enum):
 
 @dataclass
 class _InFlight:
+    """An op the runner has been sent, and when (time.monotonic())."""
+
     op: NativeOp
     sent_at: float
 
@@ -456,6 +471,13 @@ class NativeRunnerClient:
             self._lines_ready.notify()
 
     def _write_loop(self) -> None:
+        """Writer thread: the only owner of the runner's stdin.
+
+        Callers enqueue lines under their own lock and never block on a full
+        pipe; this thread does the blocking writes. A None line closes stdin
+        (EOF asks the runner to finish and exit). A broken pipe ends the
+        thread quietly, since the reader settles the ops when stdout closes.
+        """
         assert self._proc is not None
         while True:
             with self._lines_ready:
@@ -526,6 +548,7 @@ class NativeRunnerClient:
             )
 
     def _handle_line(self, line: bytes) -> None:
+        """Record the op one result line answers and free what it held."""
         try:
             result = json.loads(line)
             op_id = result["id"]
@@ -570,6 +593,12 @@ class NativeRunnerClient:
                 self._cond.notify_all()
 
     def _expire_overdue(self) -> None:
+        """Fail every in-flight op still silent past deadline_ms + grace.
+
+        The runner answers each request by its deadline, so silence after
+        the grace means the result line was lost or unreadable. Failing the
+        op frees its host slot and out_file and keeps wait() from hanging.
+        """
         now = time.monotonic()
         with self._cond:
             overdue = [
@@ -617,6 +646,8 @@ class NativeRunnerClient:
         self._enqueue_line(None)
 
     def _join_threads(self) -> None:
+        """Wait (bounded) for both threads and the process to finish,
+        terminating the process if it outlives the wait."""
         for thread in (self._reader, self._writer):
             if thread is not None and thread is not threading.current_thread():
                 thread.join(timeout=_CLOSE_TIMEOUT_S)

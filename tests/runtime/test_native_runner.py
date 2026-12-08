@@ -146,7 +146,15 @@ def test_get_and_put_records_keep_the_cli_shape_and_paths(tmp_path, runner_bin):
     # completion line for an ok get (see native_runner.op_log_text).
     log_lines = Path(get["log_file"]).read_text().splitlines()
     assert len(log_lines) == 2
-    assert '"ok": true' in log_lines[0]
+    result = json.loads(log_lines[0])
+    assert {k: result[k] for k in ("id", "op", "node", "uri", "ok", "error")} == {
+        "id": "event-2",
+        "op": "get",
+        "node": "h1",
+        "uri": URI,
+        "ok": True,
+        "error": None,
+    }
     assert log_lines[1] == "[ceforeemu-runner] Completed to get all the chunks."
 
 
