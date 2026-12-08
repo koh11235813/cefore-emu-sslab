@@ -12,6 +12,7 @@ import resource
 import signal
 import sys
 import time
+from argparse import Namespace
 from collections import defaultdict
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -19,7 +20,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.core.artifacts import content_log_name, safe_uri_label
-from src.core.config.validator import validate_config
+from src.core.config.validator import validate_config, validate_merged_args
 from src.core.flap_state import FlapState
 from src.runtime.command_runner import FakeCommandRunner
 from src.runtime import native_runner
@@ -597,3 +598,12 @@ def test_runner_runs_in_its_own_session(tmp_path, runner_bin):
     finally:
         client.close()
     assert client._proc.poll() == 0
+
+
+def test_config_key_rejects_an_empty_path():
+    # "" would otherwise validate and quietly mean the CLI path, though the
+    # key's only purpose is to switch the runner on.
+    message = "native_content_runner must be a non-empty path or null"
+    assert validate_config({"native_content_runner": ""}) == [message]
+    assert validate_config({"native_content_runner": "  "}) == [message]
+    assert message in validate_merged_args(Namespace(native_content_runner=""))
