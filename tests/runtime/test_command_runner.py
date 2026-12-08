@@ -121,6 +121,26 @@ class TestMininetCommandRunnerRoot:
         assert result.cancelled is False
         assert result.returncode != 0
 
+    def test_captured_run_honours_cancel_and_keeps_output(self):
+        runner = MininetCommandRunner(net=None)
+        cancel = threading.Event()
+        threading.Timer(0.2, cancel.set).start()
+        start = time.monotonic()
+        result = runner.run(
+            ROOT_SENTINEL, ["sh", "-c", "echo early; exec sleep 10"],
+            cancel_event=cancel,
+        )
+        assert time.monotonic() - start < 3
+        assert result.cancelled is True
+        assert result.stdout == "early\n"
+
+    def test_captured_run_with_cancel_event_returns_stdout(self):
+        runner = MininetCommandRunner(net=None)
+        result = runner.run(ROOT_SENTINEL, ["echo", "hi"], cancel_event=threading.Event())
+        assert result.returncode == 0
+        assert result.stdout == "hi\n"
+        assert result.cancelled is False
+
     def test_start_wait_cancel_sets_cancelled(self, tmp_path):
         log = tmp_path / "cancel.log"
         runner = MininetCommandRunner(net=None)

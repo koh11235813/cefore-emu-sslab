@@ -12,6 +12,7 @@ CommandHandle / Node name / Root sentinel).
 
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
 import time
@@ -168,19 +169,35 @@ class CommandRunner(ABC):
         """Send SIGKILL to the command (best effort)."""
 
 
-def _terminate_proc(proc) -> None:
-    """Terminate a process and escalate to kill if it does not promptly exit."""
+def _signal_proc(proc, sig) -> None:
+    """Send ``sig`` to the command and everything it forked.
+
+    Host commands are session leaders on both backends (Mininet's ``mnexec
+    -d`` and NetnsHost's ``start_new_session`` both setsid, then exec in
+    place), so their process group holds exactly the command and its
+    children. Root-namespace commands share Python's group and get the
+    signal alone.
+    """
+    # 2026-12-08 review fix: /usr/local/bin/cefstatus is a dash script that
+    # runs cefctrl as a child. SIGTERM to the script orphaned cefctrl, which
+    # kept the stdout pipe open, so communicate() after a timeout blocked
+    # until cefctrl gave up (up to 600 s) and the probe bound was not real.
     try:
-        proc.terminate()
+        if os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, sig)
+        else:
+            proc.send_signal(sig)
     except ProcessLookupError:
-        return
+        pass
+
+
+def _terminate_proc(proc) -> None:
+    """Terminate a command's process group; escalate to kill if it lingers."""
+    _signal_proc(proc, signal.SIGTERM)
     try:
         proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
+        _signal_proc(proc, signal.SIGKILL)
         proc.wait()
 
 
@@ -273,10 +290,10 @@ class MininetCommandRunner(CommandRunner):
                 raise ValueError("capture_stderr does not support cancel_event")
             return self._run_separate(node, argv, log_path, cwd, timeout)
         # Captured PIPE output must be drained with communicate() to avoid a
-        # pipe-full deadlock; that path supports a timeout but not mid-flight
-        # cancellation, so route cancellable captured runs through start/wait.
-        if log_path is None and capture and cancel_event is None:
-            return self._run_captured(node, argv, cwd, timeout)
+        # pipe-full deadlock, so captured runs (cancellable or not) take the
+        # communicate path; start/wait would leave the pipe undrained.
+        if log_path is None and capture:
+            return self._run_captured(node, argv, cwd, timeout, cancel_event)
         handle = self._spawn(node, argv, log_path, cwd, capture=capture)
         deadline = time.monotonic() + timeout if timeout is not None else None
         return self.wait(handle, deadline=deadline, cancel_event=cancel_event)
@@ -315,21 +332,43 @@ class MininetCommandRunner(CommandRunner):
             log_path=log_path,
         )
 
-    def _run_captured(self, node, argv, cwd, timeout) -> CommandResult:
-        """One-shot capture path (PIPE) using communicate to avoid deadlock."""
+    def _run_captured(
+        self, node, argv, cwd, timeout, cancel_event=None
+    ) -> CommandResult:
+        """One-shot capture path (PIPE) using communicate to avoid deadlock.
+
+        communicate() keeps what it has read across TimeoutExpired, so it is
+        called in short slices to notice ``cancel_event``; output written
+        before a timeout or cancellation is still returned.
+        """
         handle = self._spawn(node, argv, None, cwd, capture=True)
         proc = handle._proc
+        deadline = time.monotonic() + timeout if timeout is not None else None
         timed_out = False
-        try:
-            out, _ = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        cancelled = False
+        while True:
+            step = 0.1 if cancel_event is not None else None
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                step = remaining if step is None else min(step, remaining)
+            try:
+                out, _ = proc.communicate(timeout=step)
+                break
+            except subprocess.TimeoutExpired:
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out = True
+                elif cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                else:
+                    continue
             _terminate_proc(proc)
             out, _ = proc.communicate()
+            break
         return CommandResult(
             returncode=proc.returncode,
             stdout=_decode(out),
             timed_out=timed_out,
+            cancelled=cancelled,
             log_path=None,
         )
 
