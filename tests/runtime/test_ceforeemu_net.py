@@ -395,3 +395,72 @@ def test_run_cli_opens_the_shell_instead_of_mininet_cli(tmp_path, net):
         scenario.run_cli(net)
     interact.assert_called_once_with()
     cli.assert_not_called()
+
+
+def _fake_binary(path):
+    """A stand-in ceforeemu-net that echoes its argv, so `exec hN -- cmd`
+    runs for real without a netns."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('#!/bin/sh\necho "$@"\n')
+    path.chmod(0o755)
+    return path
+
+
+def test_relative_binary_still_runs_host_commands_from_the_run_dir(
+    tmp_path, monkeypatch
+):
+    """2026-12-08 review fix: daemons start with cwd=run_dir, so a
+    `./bin/ceforeemu-net` kept as given named a file that does not exist
+    there. Bootstrap resolves it against the starting directory."""
+    from tests.cli.test_bootstrap import _parse_disaster_args, _run_bootstrap
+
+    binary = _fake_binary(tmp_path / "bin" / "ceforeemu-net")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
+    args = _parse_disaster_args(
+        tmp_path,
+        "hosts: 3\nswitches: 4\n",
+        ["--no-script-log", "--ceforeemu-net", "./bin/ceforeemu-net"],
+    )
+    record = _run_bootstrap(args)
+    assert record["args"].ceforeemu_net == str(binary)
+
+    net = _mesh_scenario(run_dir, record["args"].ceforeemu_net).create_mininet(
+        LineTopo(hosts=3)
+    )
+    result = MininetCommandRunner(net).run("h0", ["true"], cwd=str(run_dir))
+    assert result.stdout == "exec h0 -- true\n"
+
+
+def test_bare_binary_name_resolves_through_path(tmp_path, monkeypatch):
+    from tests.cli.test_bootstrap import _parse_disaster_args, _run_bootstrap
+
+    binary = _fake_binary(tmp_path / "bin" / "ceforeemu-net")
+    monkeypatch.setenv("PATH", str(binary.parent))
+    args = _parse_disaster_args(
+        tmp_path,
+        "hosts: 3\nswitches: 4\nceforeemu_net: ceforeemu-net\n",
+        ["--no-script-log"],
+    )
+    assert _run_bootstrap(args)["args"].ceforeemu_net == str(binary)
+
+
+def test_bare_binary_name_not_on_path_fails_before_the_run(
+    tmp_path, monkeypatch, capsys
+):
+    from tests.cli.test_bootstrap import _parse_disaster_args, _run_bootstrap
+
+    monkeypatch.setenv("PATH", str(tmp_path))
+    args = _parse_disaster_args(
+        tmp_path,
+        "hosts: 3\nswitches: 4\n",
+        ["--no-script-log", "--ceforeemu-net", "ceforeemu-net"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        _run_bootstrap(args)
+    assert exc_info.value.code == 1
+    assert (
+        "config error: ceforeemu_net: ceforeemu-net not found on PATH"
+        in capsys.readouterr().err.splitlines()
+    )

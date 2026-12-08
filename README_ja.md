@@ -296,7 +296,7 @@ CLI フラグは `--native-content-runner PATH`（disaster のみ）。キーを
 ceforeemu_net: /path/to/ferrocef/target/release/ceforeemu-net
 ```
 
-CLI フラグは `--ceforeemu-net PATH`（disaster と `ceforeemu-connect`）。キーを省略するか `null` にすると Mininet のまま。空文字列は設定エラーになる。
+CLI フラグは `--ceforeemu-net PATH`（disaster と `ceforeemu-connect`）。キーを省略するか `null` にすると Mininet のまま。空文字列は設定エラーになる。相対パスは実行を始めたディレクトリから解決する。`/` を含まない名前は `PATH`（`sudo` では sudo の `secure_path`）から探し、見つからなければ設定エラーになる。
 
 - アドレス、FIB、デーモン、イベント、結果は変わらない。ホストのコマンドは `ceforeemu-net exec hN --` 経由で実行し、Mininet のホストと同じくネットワーク名前空間だけを切り替える。results.json と monitor.json の形も同じ。
 - `link_down`/`link_up`、`host_down`/`host_up`（と `failure_scenarios`）、`bw_set`、`--bw` は `ceforeemu-net link` と `ceforeemu-net bw` を使う。

@@ -296,7 +296,7 @@ By default Mininet builds the experiment network. Set `ceforeemu_net` to the pat
 ceforeemu_net: /path/to/ferrocef/target/release/ceforeemu-net
 ```
 
-The CLI flag is `--ceforeemu-net PATH` (disaster and `ceforeemu-connect`). Leave the key out or set it to `null` to keep Mininet. An empty string is a config error.
+The CLI flag is `--ceforeemu-net PATH` (disaster and `ceforeemu-connect`). Leave the key out or set it to `null` to keep Mininet. An empty string is a config error. A relative path is taken from the directory you start the run in; a bare name is looked up on `PATH` (under `sudo`, that is sudo's `secure_path`), and a name not found there is a config error.
 
 - Addresses, FIB, daemons, events and results are unchanged: host commands run through `ceforeemu-net exec hN --`, which changes only the network namespace, as Mininet's hosts do. results.json and monitor.json keep their shape.
 - `link_down`/`link_up`, `host_down`/`host_up` (and `failure_scenarios`), `bw_set` and `--bw` use `ceforeemu-net link` and `ceforeemu-net bw`.
