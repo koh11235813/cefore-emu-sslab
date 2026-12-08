@@ -464,3 +464,59 @@ def test_bare_binary_name_not_on_path_fails_before_the_run(
         "config error: ceforeemu_net: ceforeemu-net not found on PATH"
         in capsys.readouterr().err.splitlines()
     )
+
+
+def _start_flap(manager, net, sink):
+    """Run one flapping manager on `net` long enough for two down/up rounds."""
+    import time
+
+    from src.core.flap_state import FlapState
+    from src.runtime.failure_manager import FlexibleFailureManager, periodic_host_flap
+
+    if manager == "periodic":
+        stop = periodic_host_flap(
+            net, 3, interval=0.05, down_time=0.02, rng=None, exclude=[],
+            state=FlapState(), down_count=1, stagger=0, quiet=True, sink=sink,
+        )
+        time.sleep(0.3)
+        stop.set()
+    else:
+        cycle = {"interval": 0.05, "duration": 0.02, "count": 1}
+        mgr = FlexibleFailureManager(
+            {"strategy": "cyclic", "cycles": [cycle, cycle]}, 3, rng=None,
+            publisher_ids=set(), sink=sink,
+        )
+        _, thread = mgr.start(net, FlapState(), quiet=True)
+        thread.join(timeout=3)
+    time.sleep(0.1)  # let the last up timer fire
+
+
+@pytest.mark.parametrize("manager", ["periodic", "cyclic"])
+@pytest.mark.parametrize("action", ["down", "up"])
+def test_failed_link_command_is_recorded_and_flapping_goes_on(
+    manager, action, net, runner
+):
+    """2026-12-08 review fix: the flap/failure threads caught only Mininet's
+    AssertionError/OSError, so a failed `ceforeemu-net link` killed the
+    thread silently and later cycles never ran. It must be a failed record,
+    as a Mininet failure is."""
+    from src.runtime.command_runner import CommandResult
+    from src.runtime.results_sink import RecordingSink
+
+    def refuse(node, argv):
+        if argv[1] == "link" and argv[4] == action:
+            return CommandResult(1, stderr=f"link: {argv[2]}-{argv[3]} refused\n")
+        return None
+
+    runner.on_run = refuse
+    sink = RecordingSink()
+    with patch("src.runtime.failure_manager.info"):
+        _start_flap(manager, net, sink)
+    failed = [r for r in sink.records if r["event_type"] == f"host_{action}"]
+    assert len(failed) >= 2
+    first = failed[0]
+    switch = net.switches_of(f"h{first['host']}")[0]
+    assert (first["success"], first["error"]) == (
+        False,
+        f"ceforeemu-net link failed (rc=1): link: h{first['host']}-{switch} refused",
+    )
