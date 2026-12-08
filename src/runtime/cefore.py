@@ -14,7 +14,7 @@ from .cef_argv import (
     build_cefputfile_argv,
     build_cefsubfile_argv,
 )
-from .command_runner import MininetCommandRunner
+from .command_runner import MininetCommandRunner, map_bounded
 from .cefore_conf import read_port_num
 from .daemon_logs import (
     HostLogScope,
@@ -558,14 +558,26 @@ def status_output(result) -> str:
     return result.stdout
 
 
+# Hosts asked at once by run_cefstatus_all. Not the CPU count: a cefstatus
+# spends its time asleep in cefctrl's fixed 200 ms wait (CefC_StatusRspWait)
+# before it reads the answer, so the cores are not what limits it. The cap
+# only keeps a large topology from starting a cefctrl per host in one burst.
+CEFSTATUS_ALL_WORKERS = 16
+
+
+def _cefstatus_command(host_idx):
+    """Return (node name, argv) of the ``cefstatus`` for one host."""
+    node_name = f"h{host_idx}"
+    return node_name, ["cefstatus", "-d", f"./{node_name}"]
+
+
 def run_cefstatus(net, host_idx, *, quiet=False, timeout=None, runner=None):
     """Run cefstatus to display FIB state.
 
     Returns:
         CommandResult with returncode, stdout, and timeout/cancel flags.
     """
-    node_name = f"h{host_idx}"
-    argv = ["cefstatus", "-d", f"./{node_name}"]
+    node_name, argv = _cefstatus_command(host_idx)
     if not quiet:
         info(f"{node_name} command: {argv}\n")
     runner = runner or MininetCommandRunner(net)
@@ -575,16 +587,30 @@ def run_cefstatus(net, host_idx, *, quiet=False, timeout=None, runner=None):
     return result
 
 
-def run_cefstatus_all(net, host_num):
-    """Run cefstatus for all hosts.
+def run_cefstatus_all(net, host_num, runner=None):
+    """Run cefstatus for all hosts and log each host's report in host order.
 
     Args:
         net: Mininet network instance.
         host_num: Total number of hosts.
+        runner: Optional CommandRunner (defaults to a Mininet-backed one).
     """
+    # 2026-12-08 perf: each cefstatus sits in cefctrl's ~200 ms reply wait,
+    # so one host after another cost 2.6 s at 12 hosts and 10.9 s at 50.
+    # The hosts' cefnetds are independent, so they are asked side by side;
+    # the reports are logged afterwards, in host order, as a serial pass
+    # printed them.
+    runner = runner or MininetCommandRunner(net)
+    results = map_bounded(
+        lambda host_idx: run_cefstatus(net, host_idx, quiet=True, runner=runner),
+        list(range(host_num)),
+        max_workers=CEFSTATUS_ALL_WORKERS,
+    )
     info("\nFIB status per host:\n")
-    for host_idx in range(host_num):
-        run_cefstatus(net, host_idx)
+    for host_idx, result in enumerate(results):
+        node_name, argv = _cefstatus_command(host_idx)
+        info(f"{node_name} command: {argv}\n")
+        info(status_output(result))
 
 
 def start_cefsubfile(

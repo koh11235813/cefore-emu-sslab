@@ -1,5 +1,6 @@
 """Unit tests for cefore runtime command construction."""
 
+import threading
 import time
 from unittest.mock import MagicMock, patch
 
@@ -12,6 +13,7 @@ from src.runtime.cefore import (
     run_cefpubfile,
     run_cefputfile,
     run_cefstatus,
+    run_cefstatus_all,
     run_csmgrstatus,
     start_cefsubfile,
     status_output,
@@ -423,6 +425,42 @@ class TestRunCefstatus:
         assert out.stdout == "fib output"
         assert fake.runs[0]["node"] == "h1"
         assert fake.runs[0]["argv"] == ["cefstatus", "-d", "./h1"]
+
+
+class TestRunCefstatusAll:
+    def test_logs_every_host_report_in_host_order_even_when_answers_arrive_out_of_order(self):
+        """Hosts are asked at once; the log must still read h0, h1, h2."""
+        h0_may_answer = threading.Event()
+        fake = FakeCommandRunner()
+
+        def answer(node, argv):
+            if node == "h0":
+                # h0 answers only after h2 did, so a log written in answer
+                # order would start with h2.
+                assert h0_may_answer.wait(timeout=5)
+            if node == "h2":
+                h0_may_answer.set()
+            return CommandResult(returncode=0, stdout=f"{node} fib")
+
+        fake.on_run = answer
+        with patch.object(cefore_mod, "info") as mock_info:
+            run_cefstatus_all(MagicMock(), 3, runner=fake)
+        assert [c.args[0] for c in mock_info.call_args_list] == [
+            "\nFIB status per host:\n",
+            "h0 command: ['cefstatus', '-d', './h0']\n",
+            "h0 fib",
+            "h1 command: ['cefstatus', '-d', './h1']\n",
+            "h1 fib",
+            "h2 command: ['cefstatus', '-d', './h2']\n",
+            "h2 fib",
+        ]
+
+    def test_a_timed_out_host_logs_the_timeout_sentinel(self):
+        fake = FakeCommandRunner()
+        fake.script_run(timed_out=True)
+        with patch.object(cefore_mod, "info") as mock_info:
+            run_cefstatus_all(MagicMock(), 1, runner=fake)
+        assert mock_info.call_args_list[-1].args[0] == "error: command timeout"
 
 
 def test_start_cefnetd_removes_stale_socket_and_cefnetd_log_before_start():
