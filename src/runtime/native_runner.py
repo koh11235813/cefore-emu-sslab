@@ -138,8 +138,9 @@ def build_request(
 
     Optional fields are omitted when the event leaves them unset, so the
     runner applies cefgetfile/cefputfile's own defaults, as the CLI path does
-    by omitting the flag. Put's expiry/cache_time defaults (3000) mirror the
-    values ``_do_put`` passes to cefputfile.
+    by omitting the flag. A put event must already carry its file and the
+    lifetimes CeforeEmu sets itself (content_ops.with_put_defaults), so the
+    two paths share one source for those defaults.
     """
     host = int(event["host"])
     request: dict[str, Any] = {
@@ -158,12 +159,12 @@ def build_request(
     elif op_type == "put":
         # Relative put files resolve against CeforeEmu's cwd, the same cwd a
         # Mininet host's cefputfile runs in; the runner's cwd could differ.
-        request["file"] = os.path.abspath(event.get("file", "./sample-putfile"))
+        request["file"] = os.path.abspath(event["file"])
         optional = {
             "rate": event.get("rate"),
             "block_size": event.get("block_size"),
-            "expiry": event.get("expiry", 3000),
-            "cache_time": event.get("cache_time", 3000),
+            "expiry": event.get("expiry"),
+            "cache_time": event.get("cache_time"),
         }
     else:
         raise ValueError(f"ceforeemu-runner does not run {op_type!r} ops")

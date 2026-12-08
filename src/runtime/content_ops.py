@@ -39,6 +39,16 @@ from .result_detect import (
     detect_sub_success,
 )
 
+# cefputfile settings a put event may leave out. Both the CLI path (_do_put)
+# and the native runner path (_submit_native) fill them from this one table,
+# so a put publishes the same file with the same lifetimes on either path.
+PUT_DEFAULTS = {"file": "./sample-putfile", "expiry": 3000, "cache_time": 3000}
+
+
+def with_put_defaults(event):
+    """Return the put event with PUT_DEFAULTS filled in where it is silent."""
+    return {**PUT_DEFAULTS, **event}
+
 
 class ContentOperationRunner:
     """Execute timed content operations (put/get/pubsub_pub/pubsub_sub/ccninfo)
@@ -243,9 +253,10 @@ class ContentOperationRunner:
     # ------------------------------------------------------------------
 
     def _do_put(self, event):
+        event = with_put_defaults(event)
         host = int(event["host"])
         uri = event["uri"]
-        infile = event.get("file", "./sample-putfile")
+        infile = event["file"]
         log_path = self._log_path("cefputfile", host, uri)
         down_hosts = self._flap_state.snapshot()
         info(f"[content_runner] put h{host} uri={uri}\n")
@@ -256,8 +267,8 @@ class ContentOperationRunner:
             file_path=infile,
             rate=event.get("rate"),
             block_size=event.get("block_size"),
-            expiry=event.get("expiry", 3000),
-            cache_time=event.get("cache_time", 3000),
+            expiry=event["expiry"],
+            cache_time=event["cache_time"],
             valid_algo=event.get("valid_algo"),
             port_num=event.get("port_num"),
             log_name=str(log_path),
@@ -352,7 +363,7 @@ class ContentOperationRunner:
         op_id = f"{self._phase}-{self._native_seq}"
         request = build_request(
             op_type,
-            event,
+            with_put_defaults(event) if op_type == "put" else event,
             op_id=op_id,
             # conf_dir must be absolute: the runner resolves it against its
             # own cwd, and a wrong dir would reach the wrong cefnetd.

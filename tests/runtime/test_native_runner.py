@@ -6,6 +6,7 @@ spawns a real child process, so the pipes, threads and exit handling under
 test are the ones production uses.
 """
 
+import json
 import os
 import resource
 import signal
@@ -169,21 +170,65 @@ def test_runner_failure_maps_to_a_failed_get(tmp_path, runner_bin, monkeypatch):
     assert "Completed to get all the chunks." not in Path(get["log_file"]).read_text()
 
 
-def test_put_request_uses_absolute_paths_and_cli_defaults():
-    request = build_request(
-        "put", {"host": 2, "uri": URI}, op_id="x", conf_dir=os.path.abspath("h2")
+@pytest.fixture
+def requests_file(tmp_path, monkeypatch):
+    path = tmp_path / "requests.jsonl"
+    monkeypatch.setenv("FAKE_RUNNER_REQUESTS", str(path))
+    return path
+
+
+def _requests(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def _cli_flag(argv, flag):
+    return argv[argv.index(flag) + 1]
+
+
+def test_put_without_options_publishes_like_the_cli_path(
+    tmp_path, runner_bin, requests_file
+):
+    # A put that leaves file/expiry/cache_time out must publish the same file
+    # with the same lifetimes on both paths.
+    event = {"host": 2, "uri": URI}
+    fake = FakeCommandRunner()
+    cli = ContentOperationRunner(
+        MagicMock(),
+        run_dir=str(tmp_path / "cli"),
+        sink=RecordingSink(),
+        flap_state=FlapState(),
+        runner=fake,
     )
+    cli.start()
+    cli.submit("put", dict(event))
+    assert cli.wait_all(timeout=10) is True
+    cli.stop()
+    (run,) = fake.runs
+    argv = run["argv"]
+
+    runner, _ = _content_runner(tmp_path, runner_bin)
+    runner.start()
+    runner.submit("put", dict(event))
+    assert runner.wait_all(timeout=10) is True
+    runner.stop()
+    (request,) = _requests(requests_file)
+
     assert request == {
-        "id": "x",
+        "id": "event-1",
         "op": "put",
         "node": "h2",
         "conf_dir": os.path.abspath("h2"),
         "uri": URI,
         "deadline_ms": 60000,
-        "file": os.path.abspath("./sample-putfile"),
-        "expiry": 3000,
-        "cache_time": 3000,
+        "file": os.path.abspath(_cli_flag(argv, "-f")),
+        "expiry": int(_cli_flag(argv, "-e")),
+        "cache_time": int(_cli_flag(argv, "-t")),
     }
+    assert tuple(_cli_flag(argv, flag) for flag in ("-f", "-e", "-t")) == (
+        "./sample-putfile",
+        "3000",
+        "3000",
+    )
 
 
 # ---------------------------------------------------------------------------
