@@ -33,6 +33,13 @@ For the home-skill copy:
 ./.venv/bin/python3 <skill-dir>/scripts/run_cefore_checks.py --repo-root . --configs min_pubsub min_mixed
 ```
 
+5. To run the smoke cases on the ceforeemu-net backend instead of Mininet, pass the binary. Every case then gets `--ceforeemu-net PATH`, the validation stays the same, and each case ends with a best-effort `ceforeemu-net down`:
+
+```bash
+./.venv/bin/python3 <skill-dir>/scripts/run_cefore_checks.py --repo-root . --skip-pytest \
+  --ceforeemu-net /path/to/ferrocef/target/release/ceforeemu-net
+```
+
 ## What The Script Verifies
 
 - `tests/` — the full unit suite (the integration placeholder and the
