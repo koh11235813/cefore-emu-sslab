@@ -2,10 +2,11 @@
 # Usage: sudo .venv/bin/python3 -m src disaster --config config/examples/min_ccninfo.yaml
 #
 # ---- Cache-node / originator reasoning (Bug2 workaround) ----
-# Upstream Cefore 0.12.0 Bug2: when the ccninfo originator's cefnetd has
-# a csmgrd cache hit (CS_MODE=2) and -c is NOT set, cefnetd sends a
-# corrupt reply (network-byte-order pkt_len in the else-branch of
-# cef_netd_external_cache_seek, cef_netd.c:5487).
+# Upstream Cefore Bug2 (0.12.0, still in 0.12.1): when the ccninfo
+# originator's cefnetd has a csmgrd cache hit (CS_MODE=2) and -c is NOT set,
+# cefnetd sends a corrupt reply (network-byte-order pkt_len in the
+# else-branch of cef_netd_external_cache_seek, cef_netd.c:5487 in 0.12.0,
+# :5747 in 0.12.1).
 #   -> Originator must NOT be a cache node (CS_MODE=0).
 #
 # With the defaults (down_count=5, cache_count=0), the legacy fallback
@@ -19,8 +20,9 @@
 # originator is CS_MODE=0 anyway, so Bug2 does not apply here, but we
 # include cache_info to exercise the cache block parse path in the smoke.
 #
-# NODE_NAME and CEFORE_DIR are injected by provisioning (template.py)
-# automatically — no manual template edits needed.
+# NODE_NAME and the .cefore_env conf mirror ccninfo reads (bound over the
+# default cefnetd.conf, see ccninfo_conf_prefix) are provisioned by
+# template.py automatically — no manual template edits needed.
 # ---------------------------------------------------------------
 
 hosts: 3

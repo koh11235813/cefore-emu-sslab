@@ -190,7 +190,7 @@ events:
     # expiry: 3000               # Content Objectライフタイム (秒) [オプション]
     # cache_time: 3000           # キャッシュ削除期間 (秒) [オプション]
     # port_num: 9896             # ポート番号 [オプション]
-    # valid_algo: "crc32c"       # 検証アルゴリズム: crc32c / rsa-sha256 [オプション]
+    # valid_algo: "crc32c"       # 検証: crc32c / 秘密鍵パス (Cefore 0.12.1。rsa-sha256 は不可) [オプション]
 
   # get イベント: put より後の時刻を指定。結果は results.json に記録される（phase: "event"）
   - at: 45
@@ -202,7 +202,7 @@ events:
     # port_num: 9896             # ポート番号 [オプション]
     # sg: true                   # true: Send Long Life Interest (-z sg) [オプション]
     # owner_only: false          # true: オーナーオンリーモード [オプション]
-    # valid_algo: "crc32c"       # 検証アルゴリズム: crc32c / rsa-sha256 [オプション]
+    # valid_algo: "crc32c"       # 検証: crc32c / 秘密鍵パス (Cefore 0.12.1。rsa-sha256 は不可) [オプション]
 
   # --- コンテンツ操作イベント (pubsub_sub / pubsub_pub) --------------------
   # 同じ at 時刻でも pubsub_sub が先に起動される（優先度制御）。
@@ -215,8 +215,8 @@ events:
       wait: 20                   # cefsubfile 待機時間 (秒)
       # pipeline: 4              # パイプライン数 (>=1) [オプション]
       # port_num: 9896           # ポート番号 [オプション]
-      # ri_valid_algo: "crc32c"  # RI 検証アルゴリズム [オプション]
-      # td_valid_algo: "crc32c"  # TD 検証アルゴリズム [オプション]
+      # ri_valid_algo: "crc32c"  # RI 検証: crc32c / 秘密鍵パス [オプション]
+      # td_valid_algo: "crc32c"  # TD 検証 (ri_valid_algo と併用時は同じ値) [オプション]
 
   - at: 60
     type: pubsub_pub
@@ -224,7 +224,7 @@ events:
     uri: "ccnx:/test/event_stream"
     file: "./sample-putfile"
     pub_opts:
-      lifetime: 8                # Trigger Interest ライフタイム (秒)
+      lifetime: 8                # Trigger Interest ライフタイム (秒, 省略時 2 = Cefore 0.12.1 既定)
       # rate: 10                 # 転送レート (Mbps) [オプション]
       # expiry: 3000             # Content Object ライフタイム (秒) [オプション]
       # cache_time: 3000         # キャッシュ削除期間 (秒) [オプション]
@@ -232,8 +232,8 @@ events:
       # port_num: 9896           # ポート番号 [オプション]
       # retry_limit: 5           # リトライ上限 (>=0) [オプション]
       # target: "trg"            # ターゲット: trg / ref / both [オプション]
-      # ti_valid_algo: "crc32c"  # TI 検証アルゴリズム [オプション]
-      # rd_valid_algo: "crc32c"  # RD 検証アルゴリズム [オプション]
+      # ti_valid_algo: "crc32c"  # TI 検証: crc32c / 秘密鍵パス [オプション]
+      # rd_valid_algo: "crc32c"  # RD 検証 (ti_valid_algo と併用時は同じ値) [オプション]
 
 #   - at: 90
 #     type: compute_call           # 外部API呼び出し（bridges設定で到達性確保が必要）
