@@ -51,10 +51,8 @@ def _env_argv_prefix(env):
     """Build the ``env K=V ...`` argv prefix for an arbitrary env dict.
 
     CommandRunner.start() has no env kwarg (see its docstring in
-    command_runner.py). cefore_env_prefix() in cefore.py established the
-    same "prepend `env KEY=VAL` to argv" mechanism for the single
-    CEFORE_DIR variable; this generalizes it to an arbitrary dict since a
-    host_apps entry's env is user-defined, not fixed to one key.
+    command_runner.py), so the variables ride on an `env KEY=VAL` argv
+    prefix; the dict is user-defined, not fixed to one key.
     """
     return ["env", *(f"{key}={value}" for key, value in env.items())]
 

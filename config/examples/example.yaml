@@ -249,7 +249,8 @@ events:
   # ccninfo: host, uri が必須。originator の cefnetd が CS_MODE=2 の場合、
   #          -c なしでは Bug2 により破損応答が返るため、originator は
   #          CS_MODE=0 のホストにすること。
-  #          NODE_NAME と CEFORE_DIR は provisioning が自動注入する。
+  #          NODE_NAME は provisioning が自動注入する。ccninfo は host の
+  #          cefnetd.conf を bind mount して起動する (Cefore 0.12.1 は CEFORE_DIR を無視する)。
 #   - at: 100
 #     type: ccninfo
 #     host: 0                        # ccninfo 発行ホスト (CS_MODE=0 推奨)
