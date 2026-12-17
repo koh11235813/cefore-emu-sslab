@@ -161,9 +161,10 @@ def build_ccninfo_argv(
             ``-r`` is omitted is valid as 0.
         skip_hop: Number of upstream routers to skip (``-s``). Same
             0-vs-omitted distinction as ``hop_count``.
-        valid_algo: Validation algorithm (crc32c or rsa-sha256).
+        valid_algo: Validation algorithm; Cefore 0.12.1's ccninfo accepts
+            only rsa-sha256 (the config validator enforces it).
         port_num: Port number. Note: ``-p`` is ineffective in Cefore 0.12.0
-            due to the client parse-order bug (cef_client_init reads
+            and 0.12.1 due to the client parse-order bug (cef_client_init reads
             cefnetd.conf before ``-p`` is parsed — same upstream Bug1 that
             affects all cef_client tools). Kept in the pure builder for
             argv completeness; callers should NOT pass it (the config

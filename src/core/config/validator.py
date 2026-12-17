@@ -16,7 +16,21 @@ from ..events import (
 )
 from ..protocols import VALID_ROUTE_PROTOCOLS, normalize_route_protocol
 
-VALID_ALGOS = ("crc32c", "rsa-sha256")
+# Cefore 0.12.1 (9dbb3e0) file tools (cefgetfile, cefputfile, cefpubfile,
+# cefsubfile) hand their -v value to cef_valid_init_fortools, which returns
+# at once for "crc32c" and otherwise fopen()s the value as a private key path
+# (cef_valid.c). An algorithm name is therefore read as a path and the tool
+# exits 1 with "Invalid private key (rsa-sha256)" / "Failed to initialize
+# validation." (2026-12-17, verified live). 0.12.0 took crc32c | rsa-sha256.
+CRC32C = "crc32c"
+_ALGO_NAMES_NOT_PATHS = ("rsa-sha256", "ecdsa-256k1", "ecdsa-384r1")
+
+# ccninfo 0.12.1 sends -v through cef_valid_init_ccninfoUSER, which only
+# succeeds for rsa-sha256 with $HOME/.ccninfo/ccninfo_user-{private,public}-key
+# in place: crc32c (and anything else) leaves its result at 0 and ccninfo
+# exits 1 with "Failed to initialize validation." before it sends
+# (2026-12-17, verified live). 0.12.0 sent a CRC32C request.
+CCNINFO_VALID_ALGO = "rsa-sha256"
 
 # Event types whose ``repeat`` is an allowlist (interval/count only). The set
 # constrains both the original event (its repeat may not carry a restore form)
@@ -51,8 +65,48 @@ def _validate_number_option(
 
 
 def _validate_algo_option(errors, prefix, options, field):
-    if field in options and options[field] not in VALID_ALGOS:
-        errors.append(f"{prefix}.{field} must be one of: {', '.join(VALID_ALGOS)}")
+    """Check a file tool's validation option: ``crc32c`` or a key path.
+
+    Any other non-empty string is passed through as the private key path the
+    tool loads; only the algorithm names that 0.12.0 accepted are refused,
+    because 0.12.1 reads them as a (missing) file and exits 1.
+    """
+    if field not in options:
+        return
+    value = options[field]
+    if not isinstance(value, str) or not value:
+        errors.append(f"{prefix}.{field} must be {CRC32C} or a private key path")
+    elif value in _ALGO_NAMES_NOT_PATHS:
+        errors.append(
+            f"{prefix}.{field} must be {CRC32C} or a private key path; "
+            f"Cefore 0.12.1 reads {value!r} as a key file path and exits"
+        )
+
+
+def _validate_algo_pair(errors, prefix, options, first, second):
+    """Reject two different validation options on one pub/sub tool.
+
+    cefpubfile (-v_TI/-v_RD) and cefsubfile (-v_RI/-v_TD) 0.12.1 load one key
+    for both messages and exit 1 ("The privatekey paths specified in ... must
+    be the same.") when both flags are given with different strings, crc32c
+    included.
+    """
+    if first in options and second in options and options[first] != options[second]:
+        errors.append(
+            f"{prefix}.{first} and {prefix}.{second} must be the same "
+            "when both are set (Cefore 0.12.1 uses one key for both)"
+        )
+
+
+def _validate_ccninfo_algo_option(errors, prefix, options):
+    """Check ccninfo's ``valid_algo``: only rsa-sha256 can succeed."""
+    if "valid_algo" in options and options["valid_algo"] != CCNINFO_VALID_ALGO:
+        errors.append(
+            f"{prefix}.valid_algo must be {CCNINFO_VALID_ALGO} "
+            "(Cefore 0.12.1 ccninfo fails to initialize any other validation, "
+            "crc32c included; rsa-sha256 needs "
+            "$HOME/.ccninfo/ccninfo_user-private-key and -public-key)"
+        )
 
 
 @dataclass(frozen=True)
@@ -1413,6 +1467,9 @@ def _validate_pubsub_options(errors, prefix, event, op_type):
             errors.append(f"{option_prefix}.target must be one of: trg, ref, both")
         for field in ("ti_valid_algo", "rd_valid_algo"):
             _validate_algo_option(errors, option_prefix, options, field)
+        _validate_algo_pair(
+            errors, option_prefix, options, "ti_valid_algo", "rd_valid_algo"
+        )
     else:
         _validate_number_option(errors, option_prefix, options, "wait", minimum=0)
         for field in ("pipeline", "port_num"):
@@ -1421,6 +1478,9 @@ def _validate_pubsub_options(errors, prefix, event, op_type):
             )
         for field in ("ri_valid_algo", "td_valid_algo"):
             _validate_algo_option(errors, option_prefix, options, field)
+        _validate_algo_pair(
+            errors, option_prefix, options, "ri_valid_algo", "td_valid_algo"
+        )
 
 
 def _validate_ccninfo_options(errors, prefix, options):
@@ -1465,16 +1525,17 @@ def _validate_ccninfo_options(errors, prefix, options):
         # binary rejects skip_hop >= hop_count with usage text and exit 0.
         errors.append(f"{prefix}.skip_hop must be less than hop_count")
 
-    _validate_algo_option(errors, prefix, options, "valid_algo")
+    _validate_ccninfo_algo_option(errors, prefix, options)
     # 2026-07-27 external review: ccninfo's -p flag is ineffective in
     # Cefore 0.12.0 due to the client parse-order bug (cef_client_init
     # reads cefnetd.conf before -p is parsed, so the socket identity
     # always comes from the provisioned .cefore_env mirror, not from -p).
-    # Reject port_num so users don't silently get a no-op.
+    # Reject port_num so users don't silently get a no-op. 0.12.1 keeps
+    # the same order (ccninfo.c main), so the rejection stands.
     if "port_num" in options:
         errors.append(
             f"{prefix}.port_num is not supported for ccninfo "
-            "(Cefore 0.12.0 parse-order bug: -p is parsed after "
+            "(Cefore parse-order bug: -p is parsed after "
             "cef_client_init, so socket identity always comes from "
             "the provisioned .cefore_env mirror)"
         )

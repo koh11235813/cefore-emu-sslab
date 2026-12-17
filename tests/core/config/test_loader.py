@@ -1760,7 +1760,7 @@ def test_validate_event_content_options():
                     "host": 2,
                     "uri": "ccnx:/put",
                     "file": "./sample-putfile",
-                    "valid_algo": "sha1",
+                    "valid_algo": "rsa-sha256",
                     "expiry": True,
                 },
                 {
@@ -1784,7 +1784,7 @@ def test_validate_event_content_options():
                     "type": "pubsub_sub",
                     "host": 0,
                     "uri": "ccnx:/live",
-                    "sub_opts": {"wait": False, "ri_valid_algo": "sha1"},
+                    "sub_opts": {"wait": False, "ri_valid_algo": "rsa-sha256"},
                 },
             ]
         }
@@ -2019,7 +2019,7 @@ def test_compute_call_pub_opts_validated_like_pubsub_pub():
     )
     assert any(
         ".pub_opts.valid_algo" in e
-        for e in _compute_errors(pub_opts={"valid_algo": "bogus"})
+        for e in _compute_errors(pub_opts={"valid_algo": "rsa-sha256"})
     )
     assert _compute_errors(
         pub_opts={"expiry": 5000, "cache_time": 2500, "block_size": 1024}
@@ -2282,20 +2282,104 @@ def test_validate_ccninfo_skip_hop_less_than_hop_count_ok():
     assert errors == []
 
 
-def test_validate_ccninfo_valid_algo_rejected():
-    errors = validate_config({"events": [_ccninfo_event(valid_algo="sha1")]})
-    assert any("valid_algo" in e for e in errors)
+_CCNINFO_ALGO_ERROR = (
+    "events[0].valid_algo must be rsa-sha256 "
+    "(Cefore 0.12.1 ccninfo fails to initialize any other validation, "
+    "crc32c included; rsa-sha256 needs "
+    "$HOME/.ccninfo/ccninfo_user-private-key and -public-key)"
+)
+
+
+@pytest.mark.parametrize("algo", ["sha1", "crc32c"])
+def test_validate_ccninfo_valid_algo_rejected(algo):
+    """ccninfo 0.12.1 exits 1 before sending for any -v but rsa-sha256."""
+    errors = validate_config({"events": [_ccninfo_event(valid_algo=algo)]})
+    assert errors == [_CCNINFO_ALGO_ERROR]
 
 
 def test_validate_ccninfo_valid_algo_accepted():
-    errors = validate_config({"events": [_ccninfo_event(valid_algo="crc32c")]})
+    errors = validate_config({"events": [_ccninfo_event(valid_algo="rsa-sha256")]})
     assert errors == []
 
 
+def _file_tool_events(**valid):
+    """One put, get, pub and sub event, each carrying ``valid`` options."""
+    pub = {k: v for k, v in valid.items() if k in ("ti_valid_algo", "rd_valid_algo")}
+    sub = {k: v for k, v in valid.items() if k in ("ri_valid_algo", "td_valid_algo")}
+    plain = {k: v for k, v in valid.items() if k == "valid_algo"}
+    return [
+        {"at": 0, "type": "put", "host": 1, "uri": "ccnx:/a", "file": "./f", **plain},
+        {"at": 1, "type": "get", "host": 0, "uri": "ccnx:/a", **plain},
+        {"at": 0, "type": "pubsub_sub", "host": 0, "uri": "ccnx:/b", "sub_opts": sub},
+        {
+            "at": 1,
+            "type": "pubsub_pub",
+            "host": 1,
+            "uri": "ccnx:/b",
+            "file": "./f",
+            "pub_opts": pub,
+        },
+    ]
+
+
+@pytest.mark.parametrize("value", ["crc32c", "/usr/local/cefore/default-private-key"])
+def test_validate_file_tool_valid_algo_takes_crc32c_or_key_path(value):
+    """Cefore 0.12.1 file tools take crc32c or a private key path for -v."""
+    events = _file_tool_events(
+        valid_algo=value,
+        ti_valid_algo=value,
+        rd_valid_algo=value,
+        ri_valid_algo=value,
+        td_valid_algo=value,
+    )
+    assert validate_config({"events": events}) == []
+
+
+def test_validate_file_tool_valid_algo_rejects_rsa_sha256():
+    """0.12.1 reads rsa-sha256 as a key file path and exits 1."""
+    events = _file_tool_events(
+        valid_algo="rsa-sha256", ti_valid_algo="rsa-sha256", td_valid_algo="rsa-sha256"
+    )
+    tail = (
+        " must be crc32c or a private key path; "
+        "Cefore 0.12.1 reads 'rsa-sha256' as a key file path and exits"
+    )
+    assert validate_config({"events": events}) == [
+        "events[0].valid_algo" + tail,
+        "events[1].valid_algo" + tail,
+        "events[2].sub_opts.td_valid_algo" + tail,
+        "events[3].pub_opts.ti_valid_algo" + tail,
+    ]
+
+
+def test_validate_file_tool_valid_algo_rejects_empty():
+    errors = validate_config({"events": _file_tool_events(valid_algo="")})
+    assert errors == [
+        "events[0].valid_algo must be crc32c or a private key path",
+        "events[1].valid_algo must be crc32c or a private key path",
+    ]
+
+
+def test_validate_pubsub_valid_algo_pair_must_match():
+    """cefpubfile/cefsubfile 0.12.1 exit 1 when the two -v values differ."""
+    events = _file_tool_events(
+        ti_valid_algo="crc32c",
+        rd_valid_algo="/k",
+        ri_valid_algo="/k",
+        td_valid_algo="crc32c",
+    )
+    assert validate_config({"events": events}) == [
+        "events[2].sub_opts.ri_valid_algo and events[2].sub_opts.td_valid_algo "
+        "must be the same when both are set (Cefore 0.12.1 uses one key for both)",
+        "events[3].pub_opts.ti_valid_algo and events[3].pub_opts.rd_valid_algo "
+        "must be the same when both are set (Cefore 0.12.1 uses one key for both)",
+    ]
+
+
 def test_validate_ccninfo_port_num_rejected():
-    # Even a valid port_num is rejected — Cefore 0.12.0 parse-order bug
-    # makes -p ineffective for ccninfo.
-    errors = validate_config({"events": [_ccninfo_event(port_num=9799)]})
+    # Even a valid port_num is rejected — the ccninfo parse-order bug
+    # (0.12.0 and 0.12.1) makes -p ineffective for ccninfo.
+    errors = validate_config({"events": [_ccninfo_event(port_num=9696)]})
     assert any("port_num" in e and "parse-order bug" in e for e in errors)
 
 

@@ -153,13 +153,13 @@ class TestRunCcninfo:
             owner_only=True,
             hop_count=5,
             skip_hop=1,
-            valid_algo="crc32c",
+            valid_algo="rsa-sha256",
         )
         argv = fake.runs[0]["argv"]
         assert argv[:5] == ["ccninfo", "ccnx:/test/sample", "-c", "-o", "-r"]
         assert argv[argv.index("-r") + 1] == "5"
         assert argv[argv.index("-s") + 1] == "1"
-        assert argv[argv.index("-v") + 1] == "crc32c"
+        assert argv[argv.index("-v") + 1] == "rsa-sha256"
         assert "-p" not in argv
         assert argv[-2:] == ["-d", "./h0"]
 
@@ -190,24 +190,47 @@ class TestRunCcninfo:
         assert fake.runs[0]["timeout"] == 7
         assert fake.runs[0]["cancel_event"] is sentinel
 
-    def test_cefore_env_dir_prepends_env_prefix_to_argv(self):
+    def test_conf_dir_binds_the_hosts_conf_over_the_default(self):
+        """2026-12-17 Cefore 0.12.1: CEFORE_DIR sends cef_client_init to
+        /cefore/cefnetd.conf, so ccninfo runs in a private mount namespace
+        with the host's conf bound over the compiled-in default instead."""
         fake = FakeCommandRunner()
         run_ccninfo(
-            fake, 0, "ccnx:/test/sample",
+            fake,
+            0,
+            "ccnx:/test/sample",
             log_name="/tmp/ccninfo.log",
-            cefore_env_dir="/abs/path/h0/.cefore_env",
+            conf_dir="/abs/path/h0/.cefore_env/cefore",
         )
-        argv = fake.runs[0]["argv"]
-        assert argv[0] == "env"
-        assert argv[1] == "CEFORE_DIR=/abs/path/h0/.cefore_env"
-        assert argv[2] == "ccninfo"
+        assert fake.runs[0]["argv"] == [
+            "env",
+            "-u",
+            "CEFORE_DIR",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "--",
+            "sh",
+            "-c",
+            'mount --bind "$1" "$2" && shift 2 && exec "$@"',
+            "ccninfo-conf",
+            "/abs/path/h0/.cefore_env/cefore/cefnetd.conf",
+            "/usr/local/cefore/cefnetd.conf",
+            "ccninfo",
+            "ccnx:/test/sample",
+            "-d",
+            "./h0",
+        ]
 
-    def test_cefore_env_dir_none_has_no_env_prefix(self):
+    def test_conf_dir_none_has_no_prefix(self):
         fake = FakeCommandRunner()
         run_ccninfo(
-            fake, 0, "ccnx:/test/sample",
+            fake,
+            0,
+            "ccnx:/test/sample",
             log_name="/tmp/ccninfo.log",
-            cefore_env_dir=None,
+            conf_dir=None,
         )
         argv = fake.runs[0]["argv"]
         assert argv[0] == "ccninfo"
@@ -354,9 +377,9 @@ class TestRunCsmgrstatus:
     def test_port_num_builds_two_token_argv(self):
         fake = FakeCommandRunner()
         with patch.object(cefore_mod, "MininetCommandRunner", return_value=fake):
-            run_csmgrstatus(MagicMock(), 1, port_num=9799, host="127.0.0.1", quiet=True)
+            run_csmgrstatus(MagicMock(), 1, port_num=9696, host="127.0.0.1", quiet=True)
         argv = fake.runs[0]["argv"]
-        assert argv == ["csmgrstatus", "-p", "9799", "-h", "127.0.0.1"]
+        assert argv == ["csmgrstatus", "-p", "9696", "-h", "127.0.0.1"]
 
     def test_timeout_returns_command_result_with_timed_out_flag(self):
         fake = FakeCommandRunner()

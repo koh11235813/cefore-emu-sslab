@@ -50,7 +50,7 @@ def test_read_csmgr_port_num_defaults_when_unset(tmp_path: Path) -> None:
     node_dir.mkdir()
     (node_dir / "csmgrd.conf").write_text("#PORT_NUM=8000\n", encoding="utf-8")
 
-    assert read_csmgr_port_num(node_dir) == 9799
+    assert read_csmgr_port_num(node_dir) == 9696
 
 
 def test_tmp_daemon_log_paths_without_csmgrd_uses_cefnetd_conf(
@@ -140,7 +140,7 @@ def test_collect_daemon_logs_skips_missing_sources_and_copies_existing(
     node_dir.mkdir()
     (node_dir / "cefnetd.conf").write_text("LOCAL_SOCK_ID=1\n", encoding="utf-8")
     (node_dir / "csmgrd.conf").write_text("LOCAL_SOCK_ID=1\n", encoding="utf-8")
-    csmgr_log = tmp_dir / "csmgrd_9799_1.log"
+    csmgr_log = tmp_dir / "csmgrd_9696_1.log"
     csmgr_log.write_text("csmgrd log\n", encoding="utf-8")
     monkeypatch.setattr("src.runtime.daemon_logs._TMP_DIR", tmp_dir)
 
@@ -189,7 +189,7 @@ def test_collect_daemon_logs_continues_same_scope_after_one_source_copy_fails(
     (node_dir / "cefnetd.conf").write_text("LOCAL_SOCK_ID=0\n", encoding="utf-8")
     (node_dir / "csmgrd.conf").write_text("LOCAL_SOCK_ID=0\n", encoding="utf-8")
     cefnetd_log = tmp_dir / "cefnetd_9695_0.log"
-    csmgrd_log = tmp_dir / "csmgrd_9799_0.log"
+    csmgrd_log = tmp_dir / "csmgrd_9696_0.log"
     cefnetd_log.write_text("cefnetd log\n", encoding="utf-8")
     csmgrd_log.write_text("csmgrd log\n", encoding="utf-8")
     monkeypatch.setattr("src.runtime.daemon_logs._TMP_DIR", tmp_dir)
@@ -342,7 +342,7 @@ def test_cleanup_stale_csmgrd_log_ignores_missing_default_port_log(
 
     cleanup_stale_csmgrd_log(node_dir, 1)
 
-    assert not (tmp_dir / "csmgrd_9799_cache1.log").exists()
+    assert not (tmp_dir / "csmgrd_9696_cache1.log").exists()
     assert not configured_log.exists()
 
 
@@ -382,7 +382,7 @@ def test_stale_cleanup_helpers_target_each_daemon_independently(
         "PORT_NUM=8000\nLOCAL_SOCK_ID=cache0\n", encoding="utf-8"
     )
     cefnetd_log = tmp_dir / "cefnetd_6000_0.log"
-    csmgrd_default_log = tmp_dir / "csmgrd_9799_cache0.log"
+    csmgrd_default_log = tmp_dir / "csmgrd_9696_cache0.log"
     csmgrd_configured_log = tmp_dir / "csmgrd_8000_cache0.log"
     for log in (cefnetd_log, csmgrd_default_log, csmgrd_configured_log):
         log.write_text("old\n", encoding="utf-8")

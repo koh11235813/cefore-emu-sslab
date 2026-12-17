@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+from src.runtime.cefore import ccninfo_conf_prefix
 from src.runtime.command_runner import CommandResult, FakeCommandRunner
 from src.runtime.monitoring import (
     DEFAULT_COMMAND_TIMEOUT,
@@ -948,9 +950,10 @@ class TestCollectTargetCcninfo:
             monitor._collect_target("cefstatus", 0, {"type": "cefstatus"})
         assert fake.runs[0]["timeout"] is None
 
-    def test_ccninfo_argv_carries_cefore_dir_prefix(self, tmp_path):
-        """The ccninfo argv must be prefixed with env CEFORE_DIR=... so
-        cef_client_init reads the correct node's cefnetd.conf socket ID.
+    def test_ccninfo_argv_carries_conf_bind_prefix(self, tmp_path):
+        """The ccninfo argv must bind the host's .cefore_env conf mirror over
+        the default conf so cef_client_init reads the correct node's socket
+        ID (2026-12-17: Cefore 0.12.1 ignores CEFORE_DIR's value).
         """
         fake = FakeCommandRunner()
         fake.script_run(stdout="")
@@ -959,11 +962,12 @@ class TestCollectTargetCcninfo:
         with patch("src.runtime.monitoring.MininetCommandRunner", return_value=fake):
             monitor._collect_target("ccninfo", 0, target)
         argv = fake.runs[0]["argv"]
-        assert argv[0] == "env"
-        assert "CEFORE_DIR=" in argv[1]
-        assert ".cefore_env" in argv[1]
-        # The actual ccninfo command follows the env prefix
-        assert argv[2] == "ccninfo"
+        prefix = ccninfo_conf_prefix(
+            os.path.abspath("./h0/.cefore_env/cefore/cefnetd.conf")
+        )
+        assert argv[: len(prefix)] == prefix
+        # The actual ccninfo command follows the prefix
+        assert argv[len(prefix)] == "ccninfo"
 
     def test_unknown_type_fallback_unchanged_with_ccninfo_present(self, tmp_path):
         """The unknown-type fallback must still work now that ccninfo is
@@ -986,14 +990,14 @@ class TestCollectTargetCcninfo:
             owner_only=True,
             hop_count=5,
             skip_hop=2,
-            valid_algo="crc32c",
+            valid_algo="rsa-sha256",
             port_num=9876,
         )
         with patch("src.runtime.monitoring.MininetCommandRunner", return_value=fake):
             monitor._collect_target("ccninfo", 0, target)
         argv = fake.runs[0]["argv"]
-        # After the env prefix, the ccninfo argv should contain the flags
-        ccninfo_argv = argv[2:]  # skip ["env", "CEFORE_DIR=..."]
+        # After the conf prefix, the ccninfo argv should contain the flags
+        ccninfo_argv = argv[argv.index("ccninfo") :]
         assert "-c" in ccninfo_argv
         assert "-o" in ccninfo_argv
         assert "-r" in ccninfo_argv

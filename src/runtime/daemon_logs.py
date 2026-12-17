@@ -10,6 +10,11 @@ from .cefore_conf import read_port_num
 
 _TMP_DIR = Path("/tmp")
 
+# csmgrd's PORT_NUM when csmgrd.conf sets none; it names csmgrd's /tmp log
+# (cef_log_fopen: /tmp/csmgrd_<port>_<sockid>.log). 2026-12-17 Cefore 0.12.1
+# fix: CefC_Default_Tcp_Prot (cef_csmgr.h) moved from 9799 to 9696.
+CSMGRD_DEFAULT_PORT = 9696
+
 
 @dataclass(frozen=True)
 class HostLogScope:
@@ -39,7 +44,7 @@ def read_csmgr_port_num(node_dir: Path) -> int:
     """Read csmgrd.conf PORT_NUM, whose default differs from cefnetd."""
     conf_path = node_dir / "csmgrd.conf"
     if not conf_path.is_file():
-        return 9799
+        return CSMGRD_DEFAULT_PORT
     with conf_path.open(encoding="utf-8") as conf_file:
         for line in conf_file:
             stripped = line.strip()
@@ -51,7 +56,7 @@ def read_csmgr_port_num(node_dir: Path) -> int:
                     return int(value)
                 except ValueError:
                     break
-    return 9799
+    return CSMGRD_DEFAULT_PORT
 
 
 def tmp_daemon_log_paths(scope: HostLogScope) -> list[Path]:
@@ -101,7 +106,7 @@ def cleanup_stale_csmgrd_log(node_dir: str | Path, idx: int) -> None:
     port = read_csmgr_port_num(node_path)
     _unlink_stale_paths(
         [
-            _TMP_DIR / f"csmgrd_9799_{sockid}.log",
+            _TMP_DIR / f"csmgrd_{CSMGRD_DEFAULT_PORT}_{sockid}.log",
             _TMP_DIR / f"csmgrd_{port}_{sockid}.log",
         ]
     )
