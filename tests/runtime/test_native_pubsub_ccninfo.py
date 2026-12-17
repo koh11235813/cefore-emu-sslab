@@ -167,10 +167,13 @@ def test_options_only_the_cli_tools_have_keep_the_cli_path(
         "cefpubfile",
         "cefsubfile",
     ]
-    assert [run["argv"][2] for run in fake.runs] == ["ccninfo"]
-    assert [(r["op"], r["uri"]) for r in _requests(requests_file)] == [
-        ("ccninfo", "ccnx:/other")
+    # 2026-12-17 Cefore 0.12.1: ccninfo fails on crc32c, so the runner no
+    # longer takes it either; both valid_algo ccninfos stay on the CLI.
+    assert [run["argv"][run["argv"].index("-v") + 1] for run in fake.runs] == [
+        "rsa-sha256",
+        "crc32c",
     ]
+    assert not requests_file.exists()
     assert sorted(r["op_type"] for r in sink.records) == [
         "ccninfo",
         "ccninfo",
@@ -192,7 +195,9 @@ def test_cli_path_runs_pub_sub_and_ccninfo_without_a_runner(tmp_path):
         is True
     )
     assert [handle.argv[0] for handle in fake.starts] == ["cefsubfile", "cefpubfile"]
-    assert [run["argv"][2] for run in fake.runs] == ["ccninfo"]
+    assert [
+        run["argv"][run["argv"].index("ccninfo-conf") + 3] for run in fake.runs
+    ] == ["ccninfo"]
 
 
 # ---------------------------------------------------------------------------
@@ -229,7 +234,6 @@ def test_requests_carry_what_the_cli_flags_carry(tmp_path, runner_bin, requests_
                     "owner_only": True,
                     "hop_count": 5,
                     "skip_hop": 2,
-                    "valid_algo": "crc32c",
                 },
             ),
         )
@@ -269,7 +273,7 @@ def test_requests_carry_what_the_cli_flags_carry(tmp_path, runner_bin, requests_
         "id": "event-3",
         "op": "ccninfo",
         "node": "h1",
-        # The cefnetd.conf mirror the ccninfo CLI reads through CEFORE_DIR.
+        # The cefnetd.conf mirror the ccninfo CLI has bound over the default.
         "conf_dir": os.path.abspath("h1/.cefore_env/cefore"),
         "uri": URI,
         "deadline_ms": 10000,
@@ -277,7 +281,6 @@ def test_requests_carry_what_the_cli_flags_carry(tmp_path, runner_bin, requests_
         "publisher": True,
         "hop_limit": 5,
         "skip_hop": 2,
-        "valid_algo": "crc32c",
     }
 
 
@@ -331,8 +334,9 @@ def test_startup_grace_holds_back_only_the_pub(tmp_path, runner_bin, requests_fi
     requests = _requests(requests_file)
     # The sub is ended once its pub is done and its wait is over.
     assert [r["op"] for r in requests] == ["sub", "ccninfo", "pub", "end"]
-    # The pub still sees the sub it waited for: max(0.8 - 0.5, 3) + 5 s.
-    assert requests[2]["deadline_ms"] == 8000
+    # The pub still sees the sub it waited for: max(0.8 - 0.5, 2) + 5 s,
+    # 2 s being cefpubfile 0.12.1's default Trigger Interest lifetime.
+    assert requests[2]["deadline_ms"] == 7000
     (sub,) = sink.of_type("sub")
     (pub,) = sink.of_type("pub")
     received_ms = {
@@ -632,7 +636,7 @@ def test_a_pub_planned_while_a_sub_is_being_sent_still_claims_it(
     # scheduler is still sending a sub of its URI. The runner has that sub
     # already, as a cefsubfile has started before a CLI pub looks for it,
     # so the pub must claim it: its deadline then counts the sub's wait
-    # (max(0.5 s, 3 s) + 5 s) instead of 30 s + 5 s for no sub at all.
+    # (max(0.5 s, 2 s) + 5 s) instead of 30 s + 5 s for no sub at all.
     runner, _ = _runner(tmp_path, runner_bin)
     runner.start()
     send = NativeRunnerClient.submit
@@ -657,7 +661,7 @@ def test_a_pub_planned_while_a_sub_is_being_sent_still_claims_it(
 
     requests = _requests(requests_file)
     (pub,) = [r for r in requests if r["op"] == "pub"]
-    assert pub["deadline_ms"] == 8000
+    assert pub["deadline_ms"] == 7000
     assert [r["op"] for r in requests] == ["sub", "pub", "end"]
 
 

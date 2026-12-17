@@ -31,18 +31,66 @@ from .daemon_logs import (
 CCNINFO_GUARD_TIMEOUT = 10
 
 
-def cefore_env_prefix(env_dir: str) -> list[str]:
-    """Build the ``env CEFORE_DIR=<dir>`` argv prefix.
+# cef_client_init's fallback config, compiled in as CefC_CEFORE_DIR_DEF
+# (cef_define.h) whatever --prefix Cefore was built with.
+CEFORE_DEFAULT_CONF = "/usr/local/cefore/cefnetd.conf"
+
+# Runs in a private mount namespace: bind $1 over $2, then exec the rest.
+# Positional parameters, not interpolation, so no path is ever re-parsed.
+_BIND_THEN_EXEC = 'mount --bind "$1" "$2" && shift 2 && exec "$@"'
+
+
+def ccninfo_conf_dir(host_idx: int) -> str:
+    """Absolute path of the cefnetd.conf mirror ccninfo reads for a host.
+
+    provision_node_dirs copies each node's cefnetd.conf there (always under
+    the CWD-relative node directory, not run_dir). The CLI ccninfo has it
+    bound over the default conf (``ccninfo_conf_prefix``) and the native
+    runner reads it as its ``conf_dir``, so both read the same file.
+    """
+    return os.path.abspath(f"./h{host_idx}/.cefore_env/cefore")
+
+
+def ccninfo_conf_prefix(conf_path: str) -> list[str]:
+    """Build the argv prefix that makes ccninfo read ``conf_path``.
 
     Shared between ``run_ccninfo`` (event-driven, log-file mode) and
     monitoring (periodic, stdout mode).
 
-    Why this prefix is necessary: ccninfo parses ``-d`` AFTER
-    ``cef_client_init()``, so without ``CEFORE_DIR`` it reads
-    ``/usr/local/cefore/cefnetd.conf``'s ``LOCAL_SOCK_ID`` and connects
-    to the wrong cefnetd in multi-node Mininet runs.
+    Why this prefix is necessary: ccninfo calls ``cef_client_init()`` before
+    it parses ``-d`` (ccninfo.c main), so the socket identity (PORT_NUM,
+    LOCAL_SOCK_ID) and NODE_NAME come from the conf cef_client_init finds,
+    and without help that is the default conf of whichever cefnetd the
+    install describes, the wrong one in multi-node runs.
+
+    2026-12-17 Cefore 0.12.1 fix: the old ``env CEFORE_DIR=<dir>`` redirect
+    stopped working. 0.12.1's cef_client_init builds the CEFORE_DIR path
+    from its (empty) config_file_dir argument instead of the variable and
+    opens ``/cefore/cefnetd.conf``; ccninfo then prints "Failed to init the
+    client package." and exits 0 without sending (cef_client.c; verified
+    live). Instead ccninfo runs in its own mount namespace with the host's
+    conf bound over ``CEFORE_DEFAULT_CONF``, and with CEFORE_DIR removed so
+    an inherited one cannot steer it to ``/cefore`` either. Propagation is
+    made private first so the bind never shows in the shared namespace, and
+    two hosts' ccninfo runs never see each other's bind. The bind target
+    must exist, which ``make install`` guarantees.
     """
-    return ["env", f"CEFORE_DIR={env_dir}"]
+    return [
+        "env",
+        "-u",
+        "CEFORE_DIR",
+        "unshare",
+        "--mount",
+        "--propagation",
+        "private",
+        "--",
+        "sh",
+        "-c",
+        _BIND_THEN_EXEC,
+        "ccninfo-conf",
+        conf_path,
+        CEFORE_DEFAULT_CONF,
+    ]
 
 
 def _expected_daemon_log_path(idx: int, *, has_csmgrd: bool) -> Path:
@@ -104,7 +152,7 @@ def wait_for_cefnetd(
 
     Readiness signal: a ``cefctrl status`` whose stdout carries the status
     report (``CEFSTATUS_READY_MARKER``). Prototyped against Cefore 0.12.0
-    (a9564bb):
+    (a9564bb); 0.12.1 (9dbb3e0) still prints the marker (cef_status.c):
 
     - cefnetd binds its AF_UNIX socket ``/tmp/cef_<port>.<idx>`` ~40 ms after
       launch but enters its event loop ~0.5 s later (it first touches a ~1 GB
@@ -390,7 +438,7 @@ def run_cefputfile(
         block_size: Max payload length (bytes) of the Content Object.
         expiry: Lifetime (seconds) of the Content Object.
         cache_time: Period (seconds) after which cached Content Objects are deleted.
-        valid_algo: Validation algorithm (crc32c or rsa-sha256).
+        valid_algo: crc32c or a private key path (Cefore 0.12.1).
         port_num: Port number.
         log_name: Name of the log file.
         timeout: Optional maximum number of seconds to wait.
@@ -448,7 +496,7 @@ def run_cefgetfile(
         owner_only: If True, add -o flag for owner-only mode.
         chunk: Maximum number of chunks to retrieve.
         pipeline: Number of pipeline.
-        valid_algo: Validation algorithm (crc32c or rsa-sha256).
+        valid_algo: crc32c or a private key path (Cefore 0.12.1).
         port_num: Port number.
         sg (bool): If True, pass -z sg (Send Long Life Interest) flag.
         log_name: Name of the log file.
@@ -494,7 +542,7 @@ def run_ccninfo(
     valid_algo=None,
     timeout=CCNINFO_GUARD_TIMEOUT,
     cancel_event=None,
-    cefore_env_dir=None,
+    conf_dir=None,
 ):
     """Run ccninfo to query cache/path information for a content prefix.
 
@@ -506,14 +554,15 @@ def run_ccninfo(
         owner_only: If True, add -o flag for owner-only query.
         hop_count: Max number of routers to trace.
         skip_hop: Number of upstream routers to skip.
-        valid_algo: Validation algorithm (crc32c or rsa-sha256).
+        valid_algo: Validation algorithm; only rsa-sha256 works with
+            Cefore 0.12.1 (see the config validator).
         log_name: Name of the log file.
         timeout: Maximum number of seconds to wait (default:
             CCNINFO_GUARD_TIMEOUT — bounds a hung binary; ccninfo itself
             self-terminates well before this under normal operation).
         cancel_event: Optional threading event used to cancel the command.
-        cefore_env_dir: When set, prepend ``env CEFORE_DIR=<path>`` to the
-            command so ccninfo reads the correct node's cefnetd.conf.
+        conf_dir: When set, the directory whose ``cefnetd.conf`` ccninfo
+            must read; the command gets ``ccninfo_conf_prefix`` so it does.
 
     Returns:
         CommandResult: the full result, not just the exit code. Unlike
@@ -533,9 +582,9 @@ def run_ccninfo(
         skip_hop=skip_hop,
         valid_algo=valid_algo,
     )
-    # 2026-07-27 upstream bug workaround — see cefore_env_prefix docstring.
-    if cefore_env_dir is not None:
-        argv = [*cefore_env_prefix(cefore_env_dir), *argv]
+    # 2026-07-27 upstream bug workaround — see ccninfo_conf_prefix docstring.
+    if conf_dir is not None:
+        argv = [*ccninfo_conf_prefix(os.path.join(conf_dir, "cefnetd.conf")), *argv]
     info(f"{node_name} command: {argv}\n")
     return runner.run(
         node_name,
@@ -694,8 +743,8 @@ def run_cefpubfile(
         lifetime: Lifetime of Trigger Interest.
         retry_limit: Retry limit of Trigger Interest.
         target: Use Long Life Interest for Trigger Interest or/and Reflexive Interest (trg | ref | both).
-        ti_valid_algo: Validation algorithm for Trigger Interest (crc32c or rsa-sha256).
-        rd_valid_algo: Validation algorithm for Reflexive Data (crc32c or rsa-sha256).
+        ti_valid_algo: Trigger Interest validation: crc32c or a private key path.
+        rd_valid_algo: Reflexive Data validation; equal to ti_valid_algo if both set.
         port_num: Port number.
         log_name: Name of the log file.
 

@@ -20,6 +20,7 @@ from ..core.events import content_event_types
 from ..core.verdict import CcninfoVerdict, from_runtime_ccninfo
 from .cefore import (
     CCNINFO_GUARD_TIMEOUT,
+    ccninfo_conf_dir,
     run_ccninfo,
     run_cefgetfile,
     run_cefpubfile,
@@ -61,6 +62,13 @@ def with_put_defaults(event):
 
 # The file a pubsub_pub publishes when the event names none, on both paths.
 PUB_DEFAULT_FILE = "./sample-putfile"
+
+# cefpubfile's Trigger Interest lifetime (-l, seconds) when the event sets
+# none. 2026-12-17 Cefore 0.12.1 fix: the default became
+# CefC_Default_LifetimeSec * 1000 ms = 2 s (cefpubfile.c CefC_Def_Lifetime,
+# cef_define.h); 0.12.0 hard-coded 3000 ms. The pub deadline must not count
+# on a lifetime the tool no longer uses.
+PUB_DEFAULT_LIFETIME_S = 2
 
 # How long wait_all still waits, past its deadline, for subs it ended at that
 # deadline to report. The runner answers an end line within milliseconds;
@@ -707,7 +715,7 @@ class ContentOperationRunner:
             # ccninfo reads NODE_NAME and CCNINFO_REPLY_TIMEOUT from the
             # .cefore_env mirror provision_node_dirs writes (see _do_ccninfo);
             # the runner reads both from conf_dir, so give it the same file.
-            conf_dir=os.path.abspath(f"./h{host}/.cefore_env/cefore"),
+            conf_dir=ccninfo_conf_dir(host),
         )
 
     _NATIVE_PLANS: dict[str, str] = {
@@ -942,7 +950,7 @@ class ContentOperationRunner:
             remaining_sub_wait = max(0.0, max(sub_deadlines) - time.monotonic())
         else:
             remaining_sub_wait = 30.0
-        lifetime_sec = float(pub_opts.get("lifetime", 3))
+        lifetime_sec = float(pub_opts.get("lifetime", PUB_DEFAULT_LIFETIME_S))
         return max(remaining_sub_wait, lifetime_sec) + 5.0
 
     def _record_pub(self, host, uri, log_path, result):
@@ -977,10 +985,8 @@ class ContentOperationRunner:
         log_path = self._log_path("ccninfo", host, uri)
         down_hosts = self._flap_state.snapshot()
 
-        # The .cefore_env directory is provisioned by provision_node_dirs under
-        # the node's working directory — always CWD-relative, not under run_dir
-        # (which holds log/artifact output).
-        cefore_env_dir = os.path.abspath(f"./h{host}/.cefore_env")
+        # The cefnetd.conf mirror ccninfo must read (see ccninfo_conf_dir).
+        conf_dir = ccninfo_conf_dir(host)
 
         info(f"[content_runner] ccninfo h{host} uri={uri}\n")
 
@@ -996,7 +1002,7 @@ class ContentOperationRunner:
                 skip_hop=event.get("skip_hop"),
                 valid_algo=event.get("valid_algo"),
                 cancel_event=self._cancel_event,
-                cefore_env_dir=cefore_env_dir,
+                conf_dir=conf_dir,
             )
 
         self._record_ccninfo(event, log_path, down_hosts, run)

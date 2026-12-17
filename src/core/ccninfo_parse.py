@@ -2,7 +2,9 @@
 
 Fixture provenance: the grammar below is pinned against REAL captured
 stdout+stderr from `/usr/local/bin/ccninfo`, Cefore 0.12.0, captured
-2026-07-27 against this repo's disaster scenario (3-host mesh, k=1). See
+2026-07-27 against this repo's disaster scenario (3-host mesh, k=1). The
+0.12.1 ccninfo prints the same lines (checked 2026-12-17 in the ferrocef
+repo, line for line against its runner for 7 option sets). See
 tests/fixtures/ccninfo/README.md for the exact capture commands and the
 NODE_NAME quirk (responder/route node tokens render as an IP when
 NODE_NAME is unset, or as that name otherwise — both forms are opaque

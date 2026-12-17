@@ -18,7 +18,7 @@ If the "-f" option is omitted, the last name of the specified URI becomes the in
 | rate       | Sending rate (Mbps) from the app (cefputfile) to the network stack (cefnetd). <br>If you enter more than four decimal places, the value will be rounded to three decimal places, and any digits beyond that will be ignored. <br>Range: 0.001 <= rate <= 10240.000 (default: 5) |
 | expiry | Lifetime (s) of Content Object. Long value may improve the hit ratio, but it increases the risk of retaining outdated content objects. <br>Range: 1 <= expiry <= 86400 (default: 3600) |
 | cache_time | Recommended cache time (RCT) (s) of the ContentObject packet for intermediate routers. <br>Range: 1 <= cache_time <= 65535 (default: 300) |
-| valid_alg  | Validation algorithm used for the message. If no validation algorithm specified, validation will not be performed. In this version, validation algorithm must be either rsa-sha256 or crc32c. |
+| valid_alg  | Validation used for the message. If none is specified, validation will not be performed. **Cefore 0.12.1:** either `crc32c` or the path of a private key file (`--validation_oob` and `--keyid_style 0-2` go with a key path). `rsa-sha256` is read as a file path and the tool exits 1 ("Invalid private key (rsa-sha256)", "Failed to initialize validation."); 0.12.0 took rsa-sha256 or crc32c. |
 
 
 ## 2. cefgetfile
@@ -36,7 +36,7 @@ If the "-f" option is omitted, the last name of the specified URI becomes the in
 | -o         | Retrieve content directly from the publisher app instead of from the in-network router's cache. If the publisher is unknown (for example, the route is disconnected or the publisher is down), content cannot be retrieved. |
 | chunk      | Specify the number of chunks to get. The application terminates when it receives the specified number of chunks.  |
 | pipeline   | Specify the number of pipelines when sending interest. The default value is 4. |
-| valid_alg  | Validation algorithm used for the message. If no validation algorithm specified, validation will not be performed. In this version, validation algorithm must be either rsa-sha256 or crc32c. |
+| valid_alg  | Validation used for the message. If none is specified, validation will not be performed. **Cefore 0.12.1:** either `crc32c` or the path of a private key file (`--validation_oob` and `--keyid_style 0-2` go with a key path). `rsa-sha256` is read as a file path and the tool exits 1 ("Invalid private key (rsa-sha256)", "Failed to initialize validation."); 0.12.0 took rsa-sha256 or crc32c. |
 
 If content was successfully downloaded with cefgetfile, "Complete" is displayed as shown in bold characters below. When "Incomplete" is displayed, a packet loss has occurred and there are chunks that could not be retrieved. Even though the interest was retransmitted, the content download was interrupted.
 The "Duration" output is specified to three decimal places (rounded up to four decimal places).
@@ -69,7 +69,7 @@ cefputstream is a tool that converts stream content in STDIN into a content obje
 | rate       | Sending rate (Mbps) from the app (cefputstream) to the network stack (cefnetd). <br>Range: 1 <= rate <= 32 (default: 5) |
 | expiry | Lifetime (s) of Content Object. Long value may improve the hit ratio, but it increases the risk of retaining outdated content objects. <br>Range: 1 <= expiry <= 86400 (default: 0) |
 | cache_time | Recommended cache time (RCT) (s) of the ContentObject packet for intermediate routers. <br>Range: 1 <= cache_time <= 65535 (default: 0) |
-| valid_alg  | Validation algorithm used for the message. If no validation algorithm specified, validation will not be performed. In this version, validation algorithm must be either rsa-sha256 or crc32c. |
+| valid_alg  | Validation used for the message. If none is specified, validation will not be performed. **Cefore 0.12.1:** either `crc32c` or the path of a private key file (`--validation_oob` and `--keyid_style 0-2` go with a key path). `rsa-sha256` is read as a file path and the tool exits 1 ("Invalid private key (rsa-sha256)", "Failed to initialize validation."); 0.12.0 took rsa-sha256 or crc32c. |
 
 
 ## 5. cefgetstream
@@ -85,7 +85,7 @@ cefgetstream is a tool that shows the stream content of the specified URI retrie
 | chunk      | Specify the number of chunks to get. The application terminates when it receives the specified number of chunks.|
 | pipeline   | Specify the number of pipelines when sending interest (default: 4). |
 | lifetime   | Specify lifetime interval inserted in Symbolic Interest (default: 4).<br>If this value is bigger than the value configured in cefnetd, it will be ignored, and the value configured in cefnetd will be used. |
-| valid_alg  | Validation algorithm used for the message. If no validation algorithm specified, validation will not be performed. In this version, validation algorithm must be either rsa-sha256 or crc32c. |
+| valid_alg  | Validation used for the message. If none is specified, validation will not be performed. **Cefore 0.12.1:** either `crc32c` or the path of a private key file (`--validation_oob` and `--keyid_style 0-2` go with a key path). `rsa-sha256` is read as a file path and the tool exits 1 ("Invalid private key (rsa-sha256)", "Failed to initialize validation."); 0.12.0 took rsa-sha256 or crc32c. |
 
 ## 6. cefinfo
 
@@ -122,12 +122,13 @@ cefinfo terminates when a single reply message is given back (the default behavi
   &emsp;N cache information-N*
 
 
-> **2026-07-27 characterization notes (Cefore 0.12.0):**
+> **2026-07-27 characterization notes (Cefore 0.12.0; 2026-12-17 rechecked on 0.12.1, commit 9dbb3e0):**
 > - The executable is named `ccninfo` in 0.10.x+; `cefinfo` is the legacy name.
 > - Explicit `-s` minimum is 1 (`-s 0` is rejected with usage AND exit 0).
 > - ccninfo always runs for REPLY_TIMEOUT+1 (~5s) even after a successful reply, contradicting the "terminates when a single reply is given back" text above.
-> - **Upstream Bug1 (client -d parse order):** ccninfo parses `-d` AFTER `cef_client_init()`, so the wrong `LOCAL_SOCK_ID` socket is opened and replies are silently discarded. `-p` is also affected by the same parse-order bug: it is parsed after `cef_client_init`, so port_num never overrides the socket identity. Workaround: set `CEFORE_DIR` env var to point at the correct node's config directory.
-> - **Upstream Bug2 (cache-hit originator without -c):** When the originator's cefnetd has a csmgrd cache hit (`CS_MODE=2`) and `-c` is NOT set, `cefnetd_external_cache_seek`'s else-branch (`cef_netd.c:5487`) reads `pkt_len` back in network byte order, producing a corrupt reply that the client discards. Workaround: the ccninfo originator must be `CS_MODE=0`, or use `-c`, or set `skip_hop>=1`.
+> - **Upstream Bug1 (client -d parse order):** ccninfo parses `-d` AFTER `cef_client_init()`, so the wrong `LOCAL_SOCK_ID` socket is opened and replies are silently discarded. `-p` is also affected by the same parse-order bug: it is parsed after `cef_client_init`, so port_num never overrides the socket identity. 0.12.0 workaround: set `CEFORE_DIR` env var to point at the correct node's config directory. **0.12.1 breaks that workaround:** `cef_client_init` builds the CEFORE_DIR path from its empty `config_file_dir` argument and opens `/cefore/cefnetd.conf`, so ccninfo prints "Failed to init the client package." and exits 0 without sending. 0.12.1 workaround (what CeforeEmu does): remove `CEFORE_DIR`, run ccninfo in `unshare --mount --propagation private` and bind-mount the node's cefnetd.conf over `/usr/local/cefore/cefnetd.conf` (the compiled-in default), keeping `-d` for the log and key settings.
+> - **0.12.1 `-v`:** ccninfo accepts only `rsa-sha256`, which needs `$HOME/.ccninfo/ccninfo_user-private-key` and `ccninfo_user-public-key`. `-v crc32c` (or anything else) exits 1 with "Failed to initialize validation." before sending (`cef_valid_init_ccninfoUSER`). Without `-v`, ccninfo now exits 1 too if the conf's `PATH_PRIVATE_KEY`/`PATH_PUBLIC_KEY` pair fails to load or match; 0.12.0 ignored that result.
+> - **Upstream Bug2 (cache-hit originator without -c):** When the originator's cefnetd has a csmgrd cache hit (`CS_MODE=2`) and `-c` is NOT set, `cefnetd_external_cache_seek`'s else-branch (`cef_netd.c:5487` in 0.12.0, `:5747` in 0.12.1, still present) reads `pkt_len` back in network byte order, producing a corrupt reply that the client discards. Workaround: the ccninfo originator must be `CS_MODE=0`, or use `-c`, or set `skip_hop>=1`.
 
 ## 7. cefsubfile
 
@@ -142,7 +143,9 @@ Retrieved content is output as a file named "RNP0x{RNP value}.out" to the path s
 | uri        | URI. This parameter cannot be omitted.                        |
 | output_path| Path to output file. When "-" is specified, output to stdout. |
 | pipeline   | Specify the number of pipelines when sending Reflexive Interest. <br>Range: 1 <= pipeline <= 10000 (default: 8) |
-| valid_alg  | Validation algorithm used for the message. If no validation algorithm specified, validation will not be performed. In this version, validation algorithm must be either rsa-sha256 or crc32c. |
+| valid_alg  | Validation used for the message. If none is specified, validation will not be performed. **Cefore 0.12.1:** either `crc32c` or the path of a private key file (`--validation_oob` and `--keyid_style 0-2` go with a key path). `rsa-sha256` is read as a file path and the tool exits 1 ("Invalid private key (rsa-sha256)", "Failed to initialize validation."); 0.12.0 took rsa-sha256 or crc32c. |
+
+> **Cefore 0.12.1:** when both `-v_RI` and `-v_TD` are given they must be the same string (one key is loaded for both), else cefsubfile exits 1. cefsubfile never exits on its own after a session: it keeps listening on the URI until killed (Ctrl + C / SIGTERM).
 
 If content was successfully downloaded with cefsubfile, "Complete" is displayed. When "ERROR: Timeout" is displayed, a packet loss has occurred and there are chunks that could not be retrieved. Even though the interest was retransmitted, the content download was interrupted.
 
@@ -164,6 +167,6 @@ The "-f path" option specifies the name of the file to be pushed. It is a mandat
 | block_size | Max length of the payload of Content Object (Byte)<br>Range: 1 <= block_size <= 65000 (default: 1024)    |
 | expiry     | Reflexive Data lifetime (s). (Current time + expiry) is the effective time.<br>Range: 1 <= expiry <= 31536000 (default: 10) |
 | cache_time | The number of seconds after which Reflexive Data is cached before it is deleted.<br>Range: 1 <= cache_time <= 31536000 (default: 10) |
-| lifetime   | Specify the lifetime (s) of Trigger Interest. <br>Range: 0 <= lifetime <= 64 (default: 3) |
+| lifetime   | Specify the lifetime (s) of Trigger Interest. <br>Range: 0 <= lifetime <= 64 (default: 2 in 0.12.1, `CefC_Default_LifetimeSec`; 3 in 0.12.0) |
 | retry_limit| Maximum number of transmitted Trigger Interests to extend t-PIT lifetime. <br>Range: 0 <= retry_limit <= 65535 (default: unlimited) |
-| valid_alg  | Validation algorithm used for the message. If no validation algorithm specified, validation will not be performed. In this version, validation algorithm must be either rsa-sha256 or crc32c. |
+| valid_alg  | Validation used for the message. If none is specified, validation will not be performed. **Cefore 0.12.1:** either `crc32c` or the path of a private key file (`--validation_oob` and `--keyid_style 0-2` go with a key path). `rsa-sha256` is read as a file path and the tool exits 1 ("Invalid private key (rsa-sha256)", "Failed to initialize validation."); 0.12.0 took rsa-sha256 or crc32c. |

@@ -22,7 +22,8 @@ from ..core.ccninfo_parse import parse_ccninfo
 from ..core.paths import ensure_within_run_dir
 from .cef_argv import build_ccninfo_argv
 from .cefore import (
-    cefore_env_prefix,
+    ccninfo_conf_dir,
+    ccninfo_conf_prefix,
     run_cefstatus,
     run_csmgrstatus,
     status_output,
@@ -315,7 +316,7 @@ class Monitor:
         """Collect a ccninfo probe and return an ``(output, outcome)`` pair.
 
         Builds argv via build_ccninfo_argv with passthrough options from the
-        target dict, prepends the CEFORE_DIR env prefix, and parses stdout
+        target dict, prepends ``ccninfo_conf_prefix``, and parses stdout
         into a CcninfoReply.
 
         The output half is a dict (not a string) with keys: uri, raw, parsed,
@@ -337,11 +338,11 @@ class Monitor:
             skip_hop=target.get("skip_hop"),
             valid_algo=target.get("valid_algo"),
         )
-        # 2026-07-27 upstream bug workaround — see cefore_env_prefix docstring.
-        # Monitoring wants stdout (no log file), but still needs CEFORE_DIR so
+        # 2026-07-27 upstream bug workaround — see ccninfo_conf_prefix docstring.
+        # Monitoring wants stdout (no log file), but still needs the prefix so
         # cef_client_init reads the correct node's cefnetd.conf socket ID.
-        env_dir = os.path.abspath(f"./{node_name}/.cefore_env")
-        argv = [*cefore_env_prefix(env_dir), *argv]
+        conf_path = os.path.join(ccninfo_conf_dir(host_idx), "cefnetd.conf")
+        argv = [*ccninfo_conf_prefix(conf_path), *argv]
 
         # Always apply command_timeout regardless of fg/bg mode: a reply-less
         # ccninfo blocks ~5s per host per cycle; the fg cefstatus convention

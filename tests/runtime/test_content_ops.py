@@ -165,3 +165,37 @@ class TestCcninfoE2EExceptionPath:
         # matched=False (known failure), not matched=None.
         assert rec["responder_matched"] is False
         assert rec["route_matched"] is False
+
+
+# ---------------------------------------------------------------------------
+# Cefore 0.12.1 defaults and workarounds
+# ---------------------------------------------------------------------------
+
+
+def test_pub_deadline_counts_cefpubfiles_2s_default_lifetime(tmp_path):
+    """A pub without ``lifetime`` runs cefpubfile's default Trigger Interest
+    lifetime, 2 s since Cefore 0.12.1 (3 s before), plus 5 s."""
+    runner, _, _ = _make_runner(tmp_path)
+    # A sub whose deadline has passed leaves only the lifetime to count.
+    assert runner._pub_deadline([0.0], {}) == 7.0
+    assert runner._pub_deadline([0.0], {"lifetime": 4}) == 9.0
+
+
+def test_cli_ccninfo_reads_the_hosts_conf_through_a_bind_mount(tmp_path):
+    """The CLI ccninfo gets the host's .cefore_env mirror bound over the
+    default conf, never a CEFORE_DIR, which 0.12.1 resolves to /cefore."""
+    runner, fake, _ = _make_runner(tmp_path)
+    runner.start()
+    runner.submit(
+        "ccninfo", {"at": 0.0, "type": "ccninfo", "host": 2, "uri": "ccnx:/a"}
+    )
+    runner.wait_all(timeout=5)
+    runner.stop()
+    argv = fake.runs[0]["argv"]
+    conf = str(Path("h2/.cefore_env/cefore/cefnetd.conf").absolute())
+    assert argv[:3] == ["env", "-u", "CEFORE_DIR"]
+    assert argv[argv.index("ccninfo-conf") + 1 : argv.index("ccninfo")] == [
+        conf,
+        "/usr/local/cefore/cefnetd.conf",
+    ]
+    assert not any(arg.startswith("CEFORE_DIR=") for arg in argv)

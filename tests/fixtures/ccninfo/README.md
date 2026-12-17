@@ -12,11 +12,17 @@ put→get 済み)。各ファイル末尾の `EXIT=<rc> ELAPSED_MS=<ms>` 行は�
   (cef_netd.c:5487, Cefore 0.12.0) が `pkt_len` にネットワークバイトオーダ値を読み戻し、
   壊れた reply を送ってクライアント側検証で棄却される。回避: 発信ノードを非キャッシュ
   (CS_MODE=0) にするか `-s 1` 以上を使う。reply_multihop.out はこの回避構成で採取。
+  Cefore 0.12.1 でも同じ箇所 (cef_netd.c:5747) に残っている。
 
 - **CEFORE_DIR workaround 必須**: ccninfo クライアントは `-d` を `cef_client_init()` より後に
   解釈する上流バグがあり、既定では `/usr/local/cefore/cefnetd.conf` の LOCAL_SOCK_ID で
   ソケットを決めてしまう。マルチノード環境では
   `env CEFORE_DIR=<dir>` (`<dir>/cefore/cefnetd.conf` に対象ノードの conf を配置) で回避。
+  **Cefore 0.12.1 ではこの回避が効かない** (2026-12-17): `cef_client_init` が CEFORE_DIR の値を
+  使わず `/cefore/cefnetd.conf` を開き、"Failed to init the client package." で exit 0 する。
+  現在は CEFORE_DIR を外し、`unshare --mount --propagation private` の中で対象ノードの conf を
+  `/usr/local/cefore/cefnetd.conf` に bind mount してから ccninfo を実行する
+  (`src/runtime/cefore.py` の `ccninfo_conf_prefix`)。0.12.1 の出力形式はこのキャプチャと同じ。
 - reply があっても即終了せず CCNINFO_REPLY_TIMEOUT+1 (~5s) 走り切る (ELAPSED_MS 参照)。
 - 引数エラー (`-s 0`, `-s >= -r`) は usage を出して **exit 0**。
 - responder/route のノード表記は cefnetd.conf の NODE_NAME 依存:

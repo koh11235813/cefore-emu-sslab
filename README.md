@@ -22,6 +22,7 @@
 - [Configuration Files](#configuration-files)
   - [Content Operations (JSON)](#content-operations-json)
   - [Timed Events (YAML)](#timed-events-yaml)
+  - [Validation options](#validation-options)
   - [compute_call Events](#compute_call-events)
   - [Events under ceforeemu-connect](#events-under-ceforeemu-connect)
   - [Native content runner (native_content_runner)](#native-content-runner-native_content_runner)
@@ -71,7 +72,7 @@ A fourth topology, an external network mesh with physical Cefore device connecti
 
 ## Prerequisites
 
-- Cefore installed on Ubuntu 22.04
+- Cefore 0.12.1 (commit `9dbb3e0`) installed on Ubuntu 22.04, built with `./configure --enable-csmgr --enable-debug --enable-cache --enable-conpub` (cefnetd refuses `CS_MODE=1` without `--enable-cache` and `CS_MODE=2` without `--enable-csmgr`, and cache nodes use both). Every node of one experiment, external Cefore devices included, must run the same version: 0.12.1 changed the end-chunk TLV type (`T_ENDCHUNK` 0x0008 → 0x0007), so a 0.12.0 node cannot finish a transfer with a 0.12.1 node. Since 0.12.1 the csmgrd default port is 9696 (was 9799) and cefpubfile's Trigger Interest lifetime defaults to 2 s (was 3 s).
 - Mininet version 2.3.0 ([https://mininet.org/](https://mininet.org/))
 - Python >= 3.12
 - curl (required for `compute_call` events)
@@ -227,6 +228,14 @@ Supported event types: `link_down`, `link_up`, `fib_add`, `fib_del`, `fib_enable
 
 For a disaster `put` event, omitted `expiry` and `cache_time` are both sent as `3000` to preserve the pre-events disaster behavior. Pub/sub publication options remain explicit: omitted `pub_opts.expiry` or `pub_opts.cache_time` uses the Cefore command default.
 
+### Validation options
+
+The validation fields follow what the Cefore 0.12.1 tools accept, and the config validator rejects what they would reject:
+
+- `valid_algo` on `put`/`get` (and `compute_call`'s `pub_opts`), `pub_opts.ti_valid_algo`/`rd_valid_algo`, `sub_opts.ri_valid_algo`/`td_valid_algo`: `crc32c` or the path of a private key file. `rsa-sha256` is rejected: 0.12.1 reads it as a file path and the tool exits 1. A relative key path is taken from the host's working directory.
+- A pub's `ti_valid_algo` and `rd_valid_algo` (a sub's `ri_valid_algo` and `td_valid_algo`) must be equal when both are set; the tool loads one key for both.
+- `valid_algo` on `ccninfo` (event or monitor target): only `rsa-sha256`, which needs `$HOME/.ccninfo/ccninfo_user-private-key` and `ccninfo_user-public-key` on the machine (root's home under `sudo`). 0.12.1's ccninfo fails on `crc32c` before it sends.
+
 ### compute_call Events
 
 `compute_call` emulates edge-compute offload: the host issues an HTTP request, optionally saves the response and republishes it into the ICN.
@@ -249,7 +258,7 @@ For a disaster `put` event, omitted `expiry` and `cache_time` are both sent as `
 - `rate` (≥0.001 Mbps)
 - `block_size` (int ≥60)
 - `expiry`/`cache_time` (≥1, default `3000`)
-- `valid_algo` (crc32c/rsa-sha256)
+- `valid_algo` (`crc32c` or a private key path; see [Validation options](#validation-options))
 - `port_num` (int ≥1)
 
 Success is strict — curl exit 0 AND HTTP 2xx AND, when publishing, cefputfile exit 0 with neither run timed out nor cancelled.
@@ -272,7 +281,7 @@ Related behavior:
 
 ### Native content runner (native_content_runner)
 
-By default every content op runs as a Cefore CLI process on one worker thread, one after another. Cefore 0.12.0's `cefgetfile` and `cefputfile` each sleep 1 s before they exit, `ccninfo` holds the worker for its whole reply window (5 s by default) and `cefpubfile` until its publication ends, so events scheduled close together start seconds late. Set `native_content_runner` to the path of a `ceforeemu-runner` binary (built from the ferrocef repo with `cargo build --release -p ceforeemu-runner`) to send `get`, `put`, `pubsub_pub`, `pubsub_sub` and `ccninfo` events to that one process instead. Each op then starts when its event fires:
+By default every content op runs as a Cefore CLI process on one worker thread, one after another. Cefore 0.12.1's `cefgetfile` and `cefputfile` each sleep 1 s before they exit, `ccninfo` holds the worker for its whole reply window (5 s by default) and `cefpubfile` until its publication ends, so events scheduled close together start seconds late. Set `native_content_runner` to the path of a `ceforeemu-runner` binary (built from the ferrocef repo with `cargo build --release -p ceforeemu-runner`) to send `get`, `put`, `pubsub_pub`, `pubsub_sub` and `ccninfo` events to that one process instead. Each op then starts when its event fires:
 
 ```yaml
 native_content_runner: /path/to/ferrocef/target/release/ceforeemu-runner
@@ -281,8 +290,8 @@ native_content_runner: /path/to/ferrocef/target/release/ceforeemu-runner
 The CLI flag is `--native-content-runner PATH` (disaster only). Leave the key out or set it to `null` to keep the CLI path. An empty string is a config error.
 
 - results.json rows keep the CLI path's shape, `out_file` and `log_file`, and are judged by the same rules from what the matching CLI run would have reported. The log file holds the runner's JSON result line. When a get succeeds, the log file also gets the line `[ceforeemu-runner] Completed to get all the chunks.`, and when Trigger Data ends a pub, `[ceforeemu-runner] Receive Trigger Data, finish application.`, so `ceforeemu-log` judges them the way it judges a `cefgetfile` or `cefpubfile` log. A ccninfo's log holds only what `ccninfo` would have printed (the runner's `stdout`), so the reply, responder and route are parsed from it as before. `exit_code` is `0` for ok, `1` for a failed op, `-15` for an op that was cancelled when `wait_all` hit its deadline or the experiment stopped, and `null` when the runner crashed or never answered. A sub reads as a killed `cefsubfile` (`-15`, judged by a non-empty `RNP0x*.out` as before; `1` if it never reached cefnetd), a pub that reached its deadline as a killed `cefpubfile` (`-15`), and a ccninfo as `ccninfo`'s exit (`0`; a missing reply fails it).
-- An event that uses a flag the runner has no equivalent for stays on the CLI worker: `valid_algo`, `port_num`, `owner_only` or `sg` on a `get`; `valid_algo` or `port_num` on a `put`; `ti_valid_algo`, `rd_valid_algo` or `port_num` in `pub_opts`; `ri_valid_algo`, `td_valid_algo` or `port_num` in `sub_opts`; `valid_algo: rsa-sha256` on a `ccninfo` (`crc32c` goes to the runner). A float in a whole-number field goes to the runner as the integer the CLI tool's `atoi` reads from it: `3000.0` as `3000`, `10.5` as `10`.
-- At most 32 ops are in flight per host (cefnetd 0.12.0 keeps at most 64 app faces and closes any connect past them). A ccninfo counts for its reply window. A sub takes no slot: it starts when its event fires, as `cefsubfile` does, and a sub that listens until its pub is done must not hold back the host's gets. More than about 30 subs listening on one host at once can therefore leave a native get without a face, where the CLI worker would not. Further ops queue in submission order. Gets of one URI on one host write the same `out_file`, so they run one at a time: the next one starts only after the previous one's record is written, because the runner deletes an existing `out_file` when a get starts. Other ops on that host may start ahead of a waiting one.
+- An event that uses a flag the runner has no equivalent for stays on the CLI worker: `valid_algo`, `port_num`, `owner_only` or `sg` on a `get`; `valid_algo` or `port_num` on a `put`; `ti_valid_algo`, `rd_valid_algo` or `port_num` in `pub_opts`; `ri_valid_algo`, `td_valid_algo` or `port_num` in `sub_opts`; `valid_algo` on a `ccninfo` (the runner refuses `rsa-sha256`, and Cefore 0.12.1's ccninfo itself fails on `crc32c`, so the validator rejects that). A float in a whole-number field goes to the runner as the integer the CLI tool's `atoi` reads from it: `3000.0` as `3000`, `10.5` as `10`.
+- At most 32 ops are in flight per host (cefnetd 0.12.1 keeps at most 64 app faces and closes any connect past them). A ccninfo counts for its reply window. A sub takes no slot: it starts when its event fires, as `cefsubfile` does, and a sub that listens until its pub is done must not hold back the host's gets. More than about 30 subs listening on one host at once can therefore leave a native get without a face, where the CLI worker would not. Further ops queue in submission order. Gets of one URI on one host write the same `out_file`, so they run one at a time: the next one starts only after the previous one's record is written, because the runner deletes an existing `out_file` when a get starts. Other ops on that host may start ahead of a waiting one.
 - That hold-back covers native gets only. A `get` that stays on the CLI worker (see above) and a native `get` of the same URI on the same host can run at the same time and write the same `out_file` and log file, so one can delete or overwrite the other's output and either record can be judged from the other's file. Give such gets different URIs or hosts.
 - Ops no longer wait for each other. On the CLI worker a `get` scheduled after a `put` starts only once that put has finished. On the runner both start when their events fire, so a `get` can run before an earlier `put` of the same URI has finished publishing, and results arrive in completion order, not in event order.
 - A pub still waits `pubsub_sub_startup_grace` before it starts, so its subscribers can register, but on a timer of its own. On the CLI worker every op submitted after a pub waits through its grace and then its whole `cefpubfile` run.
@@ -420,7 +429,7 @@ host_apps:
     log: "{node_dir}/{node}.log"             # optional
 ```
 
-- `env`: `CommandRunner.start` has no env kwarg, so this becomes an `env K=V ...` argv prefix.
+- `env`: `CommandRunner.start` has no env kwarg, so this becomes an `env K=V ...` argv prefix. A libcefore app should not rely on `CEFORE_DIR` itself: Cefore 0.12.1's `cef_client_init` ignores the variable's value and opens `/cefore/cefnetd.conf` when it is given an empty config dir. Pass the directory explicitly instead (cefpyco `create_handle(ceforedir=...)`, a tool's `-d`).
 - `log`: must contain one of `{node}`, `{node_dir}`, or `{cefore_conf_dir}` when `hosts` is `"all"` or more than one host, or every host truncates the same file.
 
 Placeholders, expanded in `argv`/`env`/`cwd`/`log`:

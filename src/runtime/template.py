@@ -107,10 +107,12 @@ def provision_node_dirs(roles, base_dir: Path = Path(".")) -> list[Path]:
             # >3 hosts — hence dynamic injection.
             _set_config_value(node_dir / "cefnetd.conf", "NODE_NAME", f"h{idx}")
             # 2026-07-27 upstream bug workaround: ccninfo parses -d AFTER
-            # cef_client_init(), so CEFORE_DIR is the only way to point the
-            # binary at the correct cefnetd.conf. cef_client_init expects
-            # $CEFORE_DIR/cefore/cefnetd.conf, so we mirror the node's conf
-            # into that directory shape.
+            # cef_client_init(), so it must be pointed at the node's conf
+            # another way. The mirror keeps the $CEFORE_DIR/cefore/cefnetd.conf
+            # shape of the 0.12.0 workaround; since Cefore 0.12.1 ignores
+            # CEFORE_DIR's value, the CLI ccninfo gets this file bound over
+            # the default conf instead (cefore.ccninfo_conf_prefix), and the
+            # native runner reads it as its conf_dir.
             #
             # This copy must happen AFTER update_local_sock_id and
             # NODE_NAME injection so the mirrored conf carries both.

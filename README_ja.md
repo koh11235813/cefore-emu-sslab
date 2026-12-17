@@ -22,6 +22,7 @@
 - [設定ファイル](#設定ファイル)
   - [コンテンツ操作 (JSON)](#コンテンツ操作-json)
   - [タイムドイベント (YAML)](#タイムドイベント-yaml)
+  - [検証オプション](#検証オプション)
   - [compute_call イベント](#compute_call-イベント)
   - [ceforeemu-connect でのイベント](#ceforeemu-connect-でのイベント)
   - [ネイティブコンテンツランナー (native_content_runner)](#ネイティブコンテンツランナー-native_content_runner)
@@ -71,7 +72,7 @@ ReCefore は、Ubuntu 22.04 上で Cefore（コンテンツ指向ネットワー
 
 ## 前提条件
 
-- Ubuntu 22.04 に Cefore がインストール済みであること
+- Ubuntu 22.04 に Cefore 0.12.1（コミット `9dbb3e0`）が `./configure --enable-csmgr --enable-debug --enable-cache --enable-conpub` でビルド・インストール済みであること（`--enable-cache` がないと cefnetd は `CS_MODE=1` を、`--enable-csmgr` がないと `CS_MODE=2` を拒否し、キャッシュノードは両方を使う）。1 つの実験のノード（外部の Cefore 機器も含む）はすべて同じバージョンでなければならない。0.12.1 で終端チャンクの TLV 型が変わった（`T_ENDCHUNK` 0x0008 → 0x0007）ため、0.12.0 のノードと 0.12.1 のノードの間では転送を終えられない。0.12.1 から csmgrd の既定ポートは 9696（旧 9799）、cefpubfile の Trigger Interest lifetime の既定は 2 秒（旧 3 秒）。
 - Mininet バージョン 2.3.0 ([https://mininet.org/](https://mininet.org/))
 - Python >= 3.12
 - curl（`compute_call` イベントに必要）
@@ -227,6 +228,14 @@ events:
 
 disaster の `put` イベントでは、`expiry` と `cache_time` の省略時にどちらも `3000` を Cefore コマンドへ渡し、events 移行前の挙動を保ちます。pub/sub の publication オプションは暗黙補完せず、`pub_opts.expiry` / `pub_opts.cache_time` の省略時は Cefore コマンドの既定値を使います。
 
+### 検証オプション
+
+検証関連の項目は Cefore 0.12.1 のツールが受け付けるものに従い、ツールが拒否する値は config validator が拒否します。
+
+- `put` / `get` の `valid_algo`（`compute_call` の `pub_opts` も）、`pub_opts.ti_valid_algo` / `rd_valid_algo`、`sub_opts.ri_valid_algo` / `td_valid_algo`: `crc32c` または秘密鍵ファイルのパス。`rsa-sha256` は拒否する。0.12.1 はこれをファイルパスとして読み、ツールが終了コード 1 で終わるため。相対パスはホストの作業ディレクトリから解決される。
+- pub の `ti_valid_algo` と `rd_valid_algo`（sub の `ri_valid_algo` と `td_valid_algo`）は、両方指定するなら同じ値でなければならない。ツールは両方に 1 つの鍵を使う。
+- `ccninfo`（イベントと monitor target）の `valid_algo`: `rsa-sha256` のみ。`$HOME/.ccninfo/ccninfo_user-private-key` と `ccninfo_user-public-key` が必要（`sudo` 下では root のホーム）。0.12.1 の ccninfo は `crc32c` だと送信前に失敗する。
+
 ### compute_call イベント
 
 `compute_call` は edge-compute のオフロードを模擬します。ホストが HTTP リクエストを発行し、必要に応じてレスポンスを保存して ICN へ再発行します。
@@ -249,7 +258,7 @@ disaster の `put` イベントでは、`expiry` と `cache_time` の省略時�
 - `rate`（0.001 Mbps 以上）
 - `block_size`（60 以上の整数）
 - `expiry`/`cache_time`（1 以上、既定 `3000`）
-- `valid_algo`（crc32c/rsa-sha256）
+- `valid_algo`（`crc32c` または秘密鍵のパス。[検証オプション](#検証オプション) を参照）
 - `port_num`（1 以上の整数）
 
 成功判定は厳密で、curl の exit が 0、HTTP が 2xx、さらに再発行する場合は cefputfile の exit が 0 でどちらの実行も timeout も cancel もしていないこと、をすべて満たしたときだけ成功です。
@@ -272,7 +281,7 @@ results.json のレコードは三値の `outcome` と `detail` dict（`http_sta
 
 ### ネイティブコンテンツランナー (native_content_runner)
 
-既定ではコンテンツ操作はすべて 1 本のワーカースレッド上で Cefore CLI プロセスとして順に実行される。Cefore 0.12.0 の `cefgetfile` / `cefputfile` は終了前に 1 秒 sleep し、`ccninfo` は応答待ちの間（既定 5 秒）、`cefpubfile` は publication が終わるまでワーカーを占有するため、近い時刻に予定したイベントは数秒遅れて始まる。`native_content_runner` に `ceforeemu-runner` バイナリ（ferrocef リポジトリで `cargo build --release -p ceforeemu-runner`）のパスを指定すると、`get` / `put` / `pubsub_pub` / `pubsub_sub` / `ccninfo` はその 1 プロセスに送られ、イベント発火時に開始する。
+既定ではコンテンツ操作はすべて 1 本のワーカースレッド上で Cefore CLI プロセスとして順に実行される。Cefore 0.12.1 の `cefgetfile` / `cefputfile` は終了前に 1 秒 sleep し、`ccninfo` は応答待ちの間（既定 5 秒）、`cefpubfile` は publication が終わるまでワーカーを占有するため、近い時刻に予定したイベントは数秒遅れて始まる。`native_content_runner` に `ceforeemu-runner` バイナリ（ferrocef リポジトリで `cargo build --release -p ceforeemu-runner`）のパスを指定すると、`get` / `put` / `pubsub_pub` / `pubsub_sub` / `ccninfo` はその 1 プロセスに送られ、イベント発火時に開始する。
 
 ```yaml
 native_content_runner: /path/to/ferrocef/target/release/ceforeemu-runner
@@ -281,8 +290,8 @@ native_content_runner: /path/to/ferrocef/target/release/ceforeemu-runner
 CLI フラグは `--native-content-runner PATH`（disaster のみ）。キーを省略するか `null` にすると CLI 経路のまま。空文字列は設定エラーになる。
 
 - results.json の行は CLI 経路と同じ形・同じ `out_file` / `log_file` を保ち、対応する CLI 実行が返したはずの結果から同じ規則で判定する。ログファイルにはランナーの JSON 結果行が入る。成功した get には `[ceforeemu-runner] Completed to get all the chunks.`、Trigger Data で終わった pub には `[ceforeemu-runner] Receive Trigger Data, finish application.` の行も書くので、`ceforeemu-log` は `cefgetfile` / `cefpubfile` のログと同じように判定する。ccninfo のログには `ccninfo` が出力したはずの内容（ランナーの `stdout`）だけを書くので、応答・応答ノード・経路はこれまでどおりそこから読む。`exit_code` は成功 `0`、失敗 `1`、`wait_all` の期限切れや実験停止で取り消された操作は `-15`、ランナーのクラッシュや無応答は `null`。sub は kill された `cefsubfile` として扱い（`-15`、成否はこれまでどおり空でない `RNP0x*.out` で判定。cefnetd に届かなかったときは `1`）、期限に達した pub は kill された `cefpubfile`（`-15`）、ccninfo は `ccninfo` の終了コード（`0`。応答がなければ失敗）として扱う。
-- ランナーに相当機能のないフラグを使うイベントは CLI ワーカーで実行する。`get` の `valid_algo` / `port_num` / `owner_only` / `sg`、`put` の `valid_algo` / `port_num`、`pub_opts` の `ti_valid_algo` / `rd_valid_algo` / `port_num`、`sub_opts` の `ri_valid_algo` / `td_valid_algo` / `port_num`、`ccninfo` の `valid_algo: rsa-sha256`（`crc32c` はランナーに送る）。整数の項目に浮動小数点数を指定した場合は、CLI ツールの `atoi` が読む整数にしてランナーに送る（`3000.0` は `3000`、`10.5` は `10`）。
-- ホストごとの同時実行は最大 32（cefnetd 0.12.0 はアプリ face を最大 64 しか持たず、それを超える接続はすぐ閉じる）。ccninfo は応答待ちの間これに数える。sub は枠を使わない。`cefsubfile` と同じくイベント発火時に始まり、pub が終わるまで購読し続ける sub がホストの get を止めてはならないためである。そのため 1 ホストで同時に購読する sub が 30 程度を超えると、CLI ワーカーでは起きない、ネイティブ get が face を得られない事態がありうる。超えた分は投入順に待つ。同じホストで同じ URI を取る get は同じ `out_file` に書くので 1 つずつ実行する。ランナーは get の開始時に既存の `out_file` を消すため、次の get は前の get の記録が書き終わってから始まる。待っている get より後の別の操作が先に始まることがある。
+- ランナーに相当機能のないフラグを使うイベントは CLI ワーカーで実行する。`get` の `valid_algo` / `port_num` / `owner_only` / `sg`、`put` の `valid_algo` / `port_num`、`pub_opts` の `ti_valid_algo` / `rd_valid_algo` / `port_num`、`sub_opts` の `ri_valid_algo` / `td_valid_algo` / `port_num`、`ccninfo` の `valid_algo`（ランナーは `rsa-sha256` を受け付けず、Cefore 0.12.1 の ccninfo 自体が `crc32c` で失敗するため validator が `crc32c` を拒否する）。整数の項目に浮動小数点数を指定した場合は、CLI ツールの `atoi` が読む整数にしてランナーに送る（`3000.0` は `3000`、`10.5` は `10`）。
+- ホストごとの同時実行は最大 32（cefnetd 0.12.1 はアプリ face を最大 64 しか持たず、それを超える接続はすぐ閉じる）。ccninfo は応答待ちの間これに数える。sub は枠を使わない。`cefsubfile` と同じくイベント発火時に始まり、pub が終わるまで購読し続ける sub がホストの get を止めてはならないためである。そのため 1 ホストで同時に購読する sub が 30 程度を超えると、CLI ワーカーでは起きない、ネイティブ get が face を得られない事態がありうる。超えた分は投入順に待つ。同じホストで同じ URI を取る get は同じ `out_file` に書くので 1 つずつ実行する。ランナーは get の開始時に既存の `out_file` を消すため、次の get は前の get の記録が書き終わってから始まる。待っている get より後の別の操作が先に始まることがある。
 - この待ち合わせはネイティブの get どうしに限る。CLI ワーカーに残る `get`（上記）と、同じホスト・同じ URI のネイティブ `get` は同時に動くことがあり、同じ `out_file` とログファイルに書くので、一方の出力を他方が消したり上書きしたりし、どちらの記録も他方のファイルで判定されうる。こうした get には別の URI かホストを使うこと。
 - 操作どうしは互いを待たない。CLI ワーカーでは `put` の後に予定した `get` はその put の終了後に始まる。ランナーでは両方ともイベント発火時に始まるので、同じ URI の先行 `put` の公開が終わる前に `get` が動くことがあり、結果はイベント順ではなく完了順に届く。
 - pub はこれまでどおり `pubsub_sub_startup_grace` だけ待ってから始まり、その間に subscriber が登録できるが、待つのは pub 専用のタイマーである。CLI ワーカーでは、pub の後に投入した操作はすべて、その猶予と `cefpubfile` の実行全体を待つ。
@@ -420,7 +429,7 @@ host_apps:
     log: "{node_dir}/{node}.log"             # 任意
 ```
 
-- `env`: `CommandRunner.start` には env 引数がないので、`env K=V ...` という argv の接頭辞になります。
+- `env`: `CommandRunner.start` には env 引数がないので、`env K=V ...` という argv の接頭辞になります。libcefore を使うアプリは `CEFORE_DIR` そのものに頼らないでください。Cefore 0.12.1 の `cef_client_init` は空の設定ディレクトリを渡されると変数の値を無視して `/cefore/cefnetd.conf` を開きます。ディレクトリは明示的に渡してください（cefpyco の `create_handle(ceforedir=...)`、ツールの `-d`）。
 - `log`: `hosts` が `"all"` または複数ホストのときは `{node}`、`{node_dir}`、`{cefore_conf_dir}` のいずれかを含める必要があります。含めないと全ホストが同じファイルを上書きしてしまいます。
 
 `argv`/`env`/`cwd`/`log` で展開されるプレースホルダ：

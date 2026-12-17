@@ -1,6 +1,6 @@
 """Client for ``ceforeemu-runner``: timed content ops without the CLI's waits.
 
-Cefore 0.12.0's ``cefgetfile`` and ``cefputfile`` each ``usleep(1s)`` before
+Cefore 0.12.1's ``cefgetfile`` and ``cefputfile`` each ``usleep(1s)`` before
 they exit, ``ccninfo`` holds its reply window (5 s by default) and
 ``cefpubfile`` its whole publication, and the ContentOperationRunner runs CLI
 ops one at a time on one worker thread, so ops scheduled for the same instant
@@ -113,12 +113,13 @@ _WIRE: dict[str, _OpWire] = {
             "publisher": "owner_only",
             "hop_limit": "hop_count",
             "skip_hop": "skip_hop",
-            "valid_algo": "valid_algo",
         },
-        # The runner refuses rsa-sha256: ccninfo loads the requester's key
-        # into libcefore's process-wide validation state, which one process
-        # serving every host cannot share. crc32c reads a constant table.
-        {"valid_algo": (None, "crc32c"), "port_num": _UNSET},
+        # The runner refuses every valid_algo. rsa-sha256: ccninfo loads the
+        # requester's key into libcefore's process-wide validation state,
+        # which one process serving every host cannot share. crc32c: since
+        # 2026-12-17 (Cefore 0.12.1) ccninfo itself exits 1 on it before it
+        # sends (cef_valid_init_ccninfoUSER), so the runner refuses it too.
+        {"valid_algo": _UNSET, "port_num": _UNSET},
     ),
 }
 
@@ -147,7 +148,7 @@ _INTEGER_FIELDS = frozenset(
     }
 )
 
-# cefnetd 0.12.0 keeps at most 64 app faces (CefC_App_Conn_Num, cef_netd.h)
+# cefnetd 0.12.0 and 0.12.1 keep at most 64 app faces (CefC_App_Conn_Num, cef_netd.h)
 # and closes every connect past them at once; about 200 concurrent gets to
 # one host measured ~95 "Connection reset" (2026-12-08). A get or put holds
 # its face for its transfer, a pub until Trigger Data or its deadline, a
