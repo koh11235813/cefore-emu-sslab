@@ -154,13 +154,25 @@ events:
     prefix: "ccnx:/test/sample"
     protocol: udp
     next_hop: "10.0.1.1"
+  # 45秒の get 中だけ h0 の出口 2 本を絞り、get が遅くなる様子を見せる。
+  # h0 の FIB は h4 宛てに直結 (h0-h4) と h12 経由 (h0-h12) の 2 本を持ち、
+  # flooding で両方に Interest を出すので、片方だけ絞ると Data はもう片方から届く。
+  # 41秒: h0 が 40秒の障害から戻った直後に絞る。
   - at: 41
-    type: bw_set                 # 45秒の get 中だけ h0-h4 を絞り、get が遅くなる様子を見せる
-    nodes: [0, 4]                # 41秒: h0 が 40秒の障害から戻った直後に絞る
+    type: bw_set
+    nodes: [0, 4]
     bandwidth: 0.01              # 10 kbps
+  - at: 41
+    type: bw_set
+    nodes: [0, 12]
+    bandwidth: 0.01
   - at: 50
     type: bw_set                 # 絞りを解除
     nodes: [0, 4]
+    bandwidth: 100
+  - at: 50
+    type: bw_set
+    nodes: [0, 12]
     bandwidth: 100
   - at: 60
     type: bw_set                 # 帯域変更（共有スイッチ全体に適用）
