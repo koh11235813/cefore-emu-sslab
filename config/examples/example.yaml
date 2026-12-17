@@ -154,6 +154,14 @@ events:
     prefix: "ccnx:/test/sample"
     protocol: udp
     next_hop: "10.0.1.1"
+  - at: 41
+    type: bw_set                 # 45秒の get 中だけ h0-h4 を絞り、get が遅くなる様子を見せる
+    nodes: [0, 4]                # 41秒: h0 が 40秒の障害から戻った直後に絞る
+    bandwidth: 0.01              # 10 kbps
+  - at: 50
+    type: bw_set                 # 絞りを解除
+    nodes: [0, 4]
+    bandwidth: 100
   - at: 60
     type: bw_set                 # 帯域変更（共有スイッチ全体に適用）
     nodes: [0, 4]                # ホストインデックスのペア
